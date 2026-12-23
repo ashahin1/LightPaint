@@ -1,0 +1,159 @@
+#include "settings.hpp"
+
+namespace {
+    std::wstring GetSettingsDir() {
+        wchar_t localAppData[MAX_PATH] = {};
+        DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            return std::wstring(localAppData) + L"\\LightPaint";
+        }
+        return L"";
+    }
+
+    std::string WideToUtf8(const std::wstring& s) {
+        if (s.empty()) return {};
+        int bytes = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
+        if (bytes <= 0) return {};
+        std::string out(static_cast<size_t>(bytes), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), bytes, nullptr, nullptr);
+        return out;
+    }
+
+    std::wstring Utf8ToWide(const std::string& s) {
+        if (s.empty()) return {};
+        int chars = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+        if (chars <= 0) return {};
+        std::wstring out(static_cast<size_t>(chars), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), chars);
+        return out;
+    }
+
+    std::string Trim(std::string s) {
+        while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+        size_t start = 0;
+        while (start < s.size() && (s[start] == ' ' || s[start] == '\t')) ++start;
+        return s.substr(start);
+    }
+}
+
+std::wstring AppSettings::GetSettingsFilePath() {
+    std::wstring dir = GetSettingsDir();
+    if (dir.empty()) return L"";
+    return dir + L"\\settings.ini";
+}
+
+void AppSettings::AddRecentFile(const std::wstring& path) {
+    if (path.empty()) return;
+    recentFiles.erase(std::remove_if(recentFiles.begin(), recentFiles.end(),
+        [&](const std::wstring& existing) { return _wcsicmp(existing.c_str(), path.c_str()) == 0; }),
+        recentFiles.end());
+    recentFiles.insert(recentFiles.begin(), path);
+    if (recentFiles.size() > kMaxRecentFiles) {
+        recentFiles.resize(kMaxRecentFiles);
+    }
+}
+
+void AppSettings::Load() {
+    std::wstring path = GetSettingsFilePath();
+    if (path.empty()) return;
+
+    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return;
+
+    LARGE_INTEGER size = {};
+    if (!GetFileSizeEx(hFile, &size) || size.QuadPart <= 0 || size.QuadPart > 1024 * 1024) {
+        CloseHandle(hFile);
+        return;
+    }
+
+    std::string data(static_cast<size_t>(size.QuadPart), '\0');
+    DWORD readBytes = 0;
+    BOOL ok = ReadFile(hFile, data.data(), static_cast<DWORD>(data.size()), &readBytes, nullptr);
+    CloseHandle(hFile);
+    if (!ok) return;
+
+    recentFiles.clear();
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t nl = data.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? data.substr(pos) : data.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? data.size() : nl + 1;
+
+        line = Trim(line);
+        if (line.empty() || line[0] == ';' || line[0] == '#' || line[0] == '[') continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+
+        std::string key = Trim(line.substr(0, eq));
+        std::string val = Trim(line.substr(eq + 1));
+
+        if (key == "theme") {
+            int t = atoi(val.c_str());
+            if (t >= 0 && t <= 2) themeMode = static_cast<ThemeMode>(t);
+        } else if (key == "default_width") {
+            int w = atoi(val.c_str());
+            if (w >= 1 && w <= 16384) defaultCanvasWidth = static_cast<uint32_t>(w);
+        } else if (key == "default_height") {
+            int h = atoi(val.c_str());
+            if (h >= 1 && h <= 16384) defaultCanvasHeight = static_cast<uint32_t>(h);
+        } else if (key == "default_transparent") {
+            defaultTransparentBg = (val == "1" || val == "true");
+        } else if (key == "show_grid") {
+            showGrid = (val == "1" || val == "true");
+        } else if (key == "win_x") {
+            windowX = atoi(val.c_str());
+        } else if (key == "win_y") {
+            windowY = atoi(val.c_str());
+        } else if (key == "win_w") {
+            int w = atoi(val.c_str());
+            if (w >= 400) windowW = w;
+        } else if (key == "win_h") {
+            int h = atoi(val.c_str());
+            if (h >= 300) windowH = h;
+        } else if (key == "maximized") {
+            maximized = (val == "1" || val == "true");
+        } else if (key == "recent") {
+            std::wstring wp = Utf8ToWide(val);
+            if (!wp.empty() && recentFiles.size() < kMaxRecentFiles) {
+                recentFiles.push_back(std::move(wp));
+            }
+        }
+    }
+}
+
+void AppSettings::Save() const {
+    std::wstring dir = GetSettingsDir();
+    if (dir.empty()) return;
+    CreateDirectoryW(dir.c_str(), nullptr);
+
+    std::string out;
+    out += "[LightPaint]\r\n";
+    out += "theme=" + std::to_string(static_cast<int>(themeMode)) + "\r\n";
+    out += "default_width=" + std::to_string(defaultCanvasWidth) + "\r\n";
+    out += "default_height=" + std::to_string(defaultCanvasHeight) + "\r\n";
+    out += "default_transparent=" + std::string(defaultTransparentBg ? "1" : "0") + "\r\n";
+    out += "show_grid=" + std::string(showGrid ? "1" : "0") + "\r\n";
+    if (windowX != CW_USEDEFAULT) out += "win_x=" + std::to_string(windowX) + "\r\n";
+    if (windowY != CW_USEDEFAULT) out += "win_y=" + std::to_string(windowY) + "\r\n";
+    out += "win_w=" + std::to_string(windowW) + "\r\n";
+    out += "win_h=" + std::to_string(windowH) + "\r\n";
+    out += "maximized=" + std::string(maximized ? "1" : "0") + "\r\n";
+    for (const auto& rf : recentFiles) {
+        out += "recent=" + WideToUtf8(rf) + "\r\n";
+    }
+
+    std::wstring path = dir + L"\\settings.ini";
+    std::wstring tmpPath = path + L".tmp";
+    HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return;
+
+    DWORD written = 0;
+    BOOL ok = WriteFile(hFile, out.data(), static_cast<DWORD>(out.size()), &written, nullptr);
+    FlushFileBuffers(hFile);
+    CloseHandle(hFile);
+    if (ok && written == out.size()) {
+        MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    } else {
+        DeleteFileW(tmpPath.c_str());
+    }
+}

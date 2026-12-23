@@ -1,0 +1,274 @@
+#pragma once
+
+#include "pch.hpp"
+#include "canvas.hpp"
+#include "tools.hpp"
+#include "image_io.hpp"
+#include "print_controller.hpp"
+#include "settings.hpp"
+
+struct ThemeColors {
+    bool isDark = true;
+    D2D1_COLOR_F workspaceBg;
+    D2D1_COLOR_F chromeBg;
+    D2D1_COLOR_F ribbonBg;
+    D2D1_COLOR_F cardBg;
+    D2D1_COLOR_F controlBg;
+    D2D1_COLOR_F controlHover;
+    D2D1_COLOR_F controlActive;
+    D2D1_COLOR_F border;
+    D2D1_COLOR_F text;
+    D2D1_COLOR_F textMuted;
+    D2D1_COLOR_F accent;
+    D2D1_COLOR_F accentHover;
+    D2D1_COLOR_F danger;
+    D2D1_COLOR_F checkerA;
+    D2D1_COLOR_F checkerB;
+};
+
+enum class UiHitId : int {
+    None = 0,
+    // Menu / Quick access
+    MenuFile, MenuEdit, MenuView, MenuImage, MenuHelp,
+    QuickNew, QuickOpen, QuickSave, QuickUndo, QuickRedo, QuickPrint, QuickTheme,
+    // Tools
+    ToolBtn,
+    // Context controls (index/value encoded in itemIndex)
+    CtxSlider,
+    CtxToggle1,
+    CtxToggle2,
+    CtxToggle3,
+    CtxBtn1,
+    CtxBtn2,
+    CtxFontCycle,
+    CtxSizeMinus,
+    CtxSizePlus,
+    // Colors
+    ColorSlot1,
+    ColorSlot2,
+    ColorSwap,
+    PaletteSwatch,
+    ColorEditBtn,
+    // Status bar
+    StatusGrid,
+    StatusZoomFit,
+    StatusZoom100,
+    StatusZoomOut,
+    StatusZoomSlider,
+    StatusZoomIn,
+    // Canvas resize handles (itemIndex 0..7: TL,T,TR,R,BR,B,BL,L)
+    CanvasHandle,
+    // Selection resize handles (itemIndex 0..7)
+    SelHandle,
+    // Color picker popover
+    PickerCard, PickerClose, PickerSv, PickerHue, PickerAlpha, PickerHexBox, PickerApply,
+    // New canvas modal
+    NewCard, NewClose, NewWBox, NewHBox, NewPreset, NewBgWhite, NewBgTrans, NewCreate,
+    // Resize modal
+    ResizeCard, ResizeClose, ResizeModeImage, ResizeModeCanvas, ResizeUnitPx, ResizeUnitPct,
+    ResizeWBox, ResizeHBox, ResizeLock, ResizeBicubic, ResizeNearest, ResizeApply,
+    // Export modal
+    ExpCard, ExpClose, ExpFmtDrop, ExpFmtItem, ExpQualSlider, ExpQualMinus, ExpQualPlus,
+    ExpMatteKeep, ExpMatteWhite, ExpMatteBlack, ExpSave,
+    // Print modal
+    PrtCard, PrtClose, PrtPrinterDrop, PrtPaperDrop, PrtDropItem,
+    PrtOrientPort, PrtOrientLand, PrtScaleFit, PrtScaleFill, PrtScaleActual,
+    PrtMarginNorm, PrtMarginNarr, PrtMarginNone, PrtCopiesMinus, PrtCopiesPlus,
+    PrtSysDlg, PrtExecute,
+    // Recent modal
+    RecCard, RecClose, RecItem,
+    // Help modal
+    HelpCard, HelpClose
+};
+
+struct UiHitBox {
+    UiHitId id = UiHitId::None;
+    int itemIndex = -1;
+    D2D1_RECT_F rect = { 0, 0, 0, 0 };
+};
+
+enum class ActiveModal : int {
+    None = 0,
+    ColorPicker,
+    NewCanvas,
+    Resize,
+    Export,
+    Print,
+    Recent,
+    Help
+};
+
+struct ColorPickerState {
+    ColorHsva hsva;
+    std::wstring hexBuffer;
+    bool editingHex = false;
+    int draggingPart = 0; // 0 none, 1 SV, 2 Hue, 3 Alpha
+};
+
+struct NewCanvasModalState {
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    bool transparentBg = false;
+    int activeField = 0; // 0 none, 1 width, 2 height
+    std::wstring editBuffer;
+};
+
+struct ResizeModalState {
+    bool resizeImage = true; // true = resample image, false = resize canvas bounds
+    bool unitPercent = false;
+    uint32_t origW = 1280;
+    uint32_t origH = 720;
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    bool lockAspect = true;
+    bool bicubic = true;
+    int activeField = 0; // 0 none, 1 width, 2 height
+    std::wstring editBuffer;
+};
+
+struct ExportModalState {
+    ExportFormat format = ExportFormat::Png;
+    int quality = 92;
+    ExportMatte matte = ExportMatte::KeepAlpha;
+    bool dropdownOpen = false;
+    bool draggingQuality = false;
+    std::vector<uint8_t> encodedBytes;
+    bool encodeValid = false;
+};
+
+struct RenderState {
+    bool isDark = true;
+    ThemeMode themeMode = ThemeMode::System;
+    bool canUndo = false;
+    bool canRedo = false;
+    bool isModified = false;
+    bool showGrid = false;
+    float zoom = 1.0f;
+    float panX = 0.0f;
+    float panY = 0.0f;
+    POINT mousePt = { 0, 0 };
+    bool mouseInViewport = false;
+    int cursorCanvasX = -1;
+    int cursorCanvasY = -1;
+    bool caretVisible = true;
+    ULONGLONG animTick = 0;
+
+    // Live canvas handle resize preview
+    bool resizingCanvas = false;
+    RECT resizePreviewRect = { 0, 0, 0, 0 };
+
+    ActiveModal activeModal = ActiveModal::None;
+    ColorPickerState colorPicker;
+    NewCanvasModalState newModal;
+    ResizeModalState resizeModal;
+    ExportModalState exportModal;
+    PrintSettings printSettings;
+    std::vector<std::wstring> recentFiles;
+};
+
+class D2DRenderer {
+public:
+    D2DRenderer();
+    ~D2DRenderer();
+
+    bool Initialize(HWND hWnd);
+    void Resize(UINT width, UINT height);
+    void UpdateDpi(float dpi);
+    float GetDpiScale() const { return m_dpiScale; }
+
+    ID2D1Factory1* GetD2DFactory() const { return m_d2dFactory.Get(); }
+    IDWriteFactory* GetDWriteFactory() const { return m_dwriteFactory.Get(); }
+
+    void SyncCanvasBitmap(Canvas& canvas);
+    void InvalidateCanvasBitmap() { m_canvasBitmap.Reset(); }
+
+    void Render(Canvas& canvas, const ToolState& tools, RenderState& state);
+
+    // Coordinate conversion
+    D2D1_RECT_F GetViewportRect() const;
+    D2D1_RECT_F GetCanvasScreenRect(const Canvas& canvas, float zoom, float panX, float panY) const;
+    void ScreenToCanvas(POINT pt, const Canvas& canvas, float zoom, float panX, float panY, float& outX, float& outY) const;
+    float ComputeFitZoom(const Canvas& canvas) const;
+
+    // Hit testing against elements rendered on last frame
+    UiHitBox HitTest(POINT pt) const;
+    D2D1_RECT_F GetHitRect(UiHitId id, int itemIndex = -1) const;
+
+    float GetMenuBarHeight() const { return 34.0f * m_dpiScale; }
+    float GetRibbonHeight() const { return 78.0f * m_dpiScale; }
+    float GetStatusBarHeight() const { return 28.0f * m_dpiScale; }
+
+    static ThemeColors GetTheme(bool isDark);
+
+private:
+    HWND m_hWnd = nullptr;
+    float m_dpiScale = 1.0f;
+    UINT m_width = 0;
+    UINT m_height = 0;
+
+    ComPtr<ID3D11Device> m_d3dDevice;
+    ComPtr<ID3D11DeviceContext> m_d3dContext;
+    ComPtr<IDXGISwapChain1> m_swapChain;
+
+    ComPtr<ID2D1Factory1> m_d2dFactory;
+    ComPtr<ID2D1Device> m_d2dDevice;
+    ComPtr<ID2D1DeviceContext> m_d2dContext;
+    ComPtr<ID2D1Bitmap1> m_d2dTargetBitmap;
+
+    ComPtr<ID2D1Bitmap1> m_canvasBitmap;
+    uint32_t m_bmpW = 0;
+    uint32_t m_bmpH = 0;
+    ComPtr<ID2D1Bitmap1> m_floatingBitmap;
+    size_t m_floatingHash = 0;
+    int m_floatingW = 0;
+    int m_floatingH = 0;
+
+    ComPtr<ID2D1Bitmap1> m_checkerBitmapLight;
+    ComPtr<ID2D1Bitmap1> m_checkerBitmapDark;
+
+    ComPtr<IDWriteFactory> m_dwriteFactory;
+    ComPtr<IDWriteTextFormat> m_fmtUi;
+    ComPtr<IDWriteTextFormat> m_fmtSmall;
+    ComPtr<IDWriteTextFormat> m_fmtBold;
+    ComPtr<IDWriteTextFormat> m_fmtTitle;
+    ComPtr<IDWriteTextFormat> m_fmtMono;
+    ComPtr<IDWriteTextFormat> m_fmtCenter;
+
+    ComPtr<ID2D1SolidColorBrush> m_brush;
+    ComPtr<ID2D1StrokeStyle> m_dashedStyle;
+    ComPtr<ID2D1StrokeStyle> m_roundStrokeStyle;
+
+    std::vector<UiHitBox> m_hits;
+    std::wstring m_hoveredTooltip;
+    D2D1_RECT_F m_hoveredTooltipAnchor = { 0, 0, 0, 0 };
+
+    bool CreateDeviceIndependentResources();
+    bool CreateDeviceResources();
+    void DiscardDeviceResources();
+    void RecreateTargetBitmap();
+    void EnsureCheckerBitmaps();
+
+    void AddHit(UiHitId id, D2D1_RECT_F rect, int itemIndex = -1);
+    void SetColor(const D2D1_COLOR_F& c);
+    void DrawRoundRect(D2D1_RECT_F rc, float r, const D2D1_COLOR_F& fill, const D2D1_COLOR_F& border, float bw = 1.0f);
+    void DrawCheckerRect(D2D1_RECT_F rc, bool isDark, float cellSize = 8.0f);
+    void DrawTextStr(const std::wstring& s, D2D1_RECT_F rc, IDWriteTextFormat* fmt, const D2D1_COLOR_F& col,
+                     DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING);
+    void DrawSlider(D2D1_RECT_F trackRc, float t, const ThemeColors& th);
+    void DrawToolIcon(ToolType t, D2D1_RECT_F rc, const D2D1_COLOR_F& col);
+    void DrawShapeGeometry(const ShapePreview& p, float offX, float offY, float zoom);
+
+    void RenderMenuBar(const RenderState& state, const ThemeColors& th);
+    void RenderRibbon(const ToolState& tools, const RenderState& state, const ThemeColors& th);
+    void RenderViewport(Canvas& canvas, const ToolState& tools, const RenderState& state, const ThemeColors& th);
+    void RenderStatusBar(const Canvas& canvas, const ToolState& tools, const RenderState& state, const ThemeColors& th);
+    void RenderTooltip(const ThemeColors& th);
+
+    void RenderColorPickerModal(const ToolState& tools, const RenderState& state, const ThemeColors& th);
+    void RenderNewCanvasModal(const RenderState& state, const ThemeColors& th);
+    void RenderResizeModal(const RenderState& state, const ThemeColors& th);
+    void RenderExportModal(const Canvas& canvas, const RenderState& state, const ThemeColors& th);
+    void RenderPrintModal(const Canvas& canvas, const RenderState& state, const ThemeColors& th);
+    void RenderRecentModal(const RenderState& state, const ThemeColors& th);
+    void RenderHelpModal(const RenderState& state, const ThemeColors& th);
+};

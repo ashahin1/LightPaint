@@ -1,0 +1,35 @@
+#include <windows.h>
+#include "resource_ids.hpp"
+
+// Application Icon
+IDI_APP_ICON ICON "resources/app.ico"
+
+// Version Information
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     1,0,0,0
+PRODUCTVERSION  1,0,0,0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Antigravity Projects"
+            VALUE "FileDescription",  "LightPaint - Ultra-Fast Portable Paint Application"
+            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "InternalName",     "LightPaint"
+            VALUE "LegalCopyright",   "MIT License"
+            VALUE "OriginalFilename", "LightPaint.exe"
+            VALUE "ProductName",      "LightPaint"
+            VALUE "ProductVersion",   "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

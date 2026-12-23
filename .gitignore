@@ -1,0 +1,12 @@
+bin/
+*.obj
+*.pch
+*.pdb
+*.res
+*.exe
+*.ilk
+*.exp
+*.lib
+*.tmp
+*.lp_tmp
+.vs/
