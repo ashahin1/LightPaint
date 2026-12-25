@@ -468,6 +468,113 @@ static bool ColorWithinTolerance(uint32_t a, uint32_t b, int maxDiffSq) {
     return distSq <= maxDiffSq;
 }
 
+static uint32_t LerpStraightBgra(uint32_t a, uint32_t b, float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    if (t <= 0.0f) return a;
+    if (t >= 1.0f) return b;
+    float u = 1.0f - t;
+    float aa = (Pixel::A(a) / 255.0f) * u;
+    float ab = (Pixel::A(b) / 255.0f) * t;
+    float outA = aa + ab;
+    if (outA <= 1e-5f) return 0u;
+    float pr = Pixel::R(a) * aa + Pixel::R(b) * ab;
+    float pg = Pixel::G(a) * aa + Pixel::G(b) * ab;
+    float pb = Pixel::B(a) * aa + Pixel::B(b) * ab;
+    uint8_t oa = static_cast<uint8_t>(std::clamp(outA * 255.0f + 0.5f, 0.0f, 255.0f));
+    uint8_t or_ = static_cast<uint8_t>(std::clamp(pr / outA + 0.5f, 0.0f, 255.0f));
+    uint8_t og = static_cast<uint8_t>(std::clamp(pg / outA + 0.5f, 0.0f, 255.0f));
+    uint8_t ob = static_cast<uint8_t>(std::clamp(pb / outA + 0.5f, 0.0f, 255.0f));
+    return Pixel::MakeBgra(or_, og, ob, oa);
+}
+
+void Canvas::DrawColorReplaceSegment(float x0, float y0, float x1, float y1,
+                                     float diameter, bool round, uint32_t targetColor, uint32_t replaceColor, int tolerancePercent) {
+    if (IsEmpty()) return;
+    diameter = std::clamp(diameter, 1.0f, 160.0f);
+    tolerancePercent = std::clamp(tolerancePercent, 0, 100);
+    int maxDiff = static_cast<int>(std::lround((tolerancePercent / 100.0f) * 255.0f));
+    int maxDiffSq = maxDiff * maxDiff * 4;
+
+    float radius = diameter * 0.5f;
+    float pad = radius + 1.5f;
+    int l = static_cast<int>(std::floor(std::min(x0, x1) - pad));
+    int t = static_cast<int>(std::floor(std::min(y0, y1) - pad));
+    int r = static_cast<int>(std::ceil(std::max(x0, x1) + pad));
+    int b = static_cast<int>(std::ceil(std::max(y0, y1) + pad));
+    RECT c = ClampRect(RECT{ l, t, r, b });
+    if (c.left >= c.right || c.top >= c.bottom) return;
+
+    if (round) {
+        float outerR = radius + 0.5f;
+        for (int y = c.top; y < c.bottom; ++y) {
+            size_t rowOff = static_cast<size_t>(y) * m_width;
+            float py = static_cast<float>(y) + 0.5f;
+            for (int x = c.left; x < c.right; ++x) {
+                float px = static_cast<float>(x) + 0.5f;
+                float d = DistPointToSegment(px, py, x0, y0, x1, y1);
+                if (d >= outerR) continue;
+                uint32_t orig = m_strokeActive ? m_strokeSnapshot[rowOff + x] : m_pixels[rowOff + x];
+                if (!ColorWithinTolerance(orig, targetColor, maxDiffSq)) continue;
+                float cov = std::clamp(outerR - d, 0.0f, 1.0f);
+                uint8_t covByte = static_cast<uint8_t>(cov * 255.0f + 0.5f);
+                if (m_strokeActive) {
+                    if (covByte <= m_strokeCoverage[rowOff + x]) continue;
+                    m_strokeCoverage[rowOff + x] = covByte;
+                    m_pixels[rowOff + x] = LerpStraightBgra(orig, replaceColor, covByte / 255.0f);
+                } else {
+                    m_pixels[rowOff + x] = LerpStraightBgra(orig, replaceColor, cov);
+                }
+            }
+        }
+    } else {
+        int sizePx = std::clamp(static_cast<int>(std::lround(diameter)), 1, 160);
+        int halfLo = (sizePx - 1) / 2;
+        int halfHi = sizePx - 1 - halfLo;
+        int ix0 = static_cast<int>(std::lround(x0));
+        int iy0 = static_cast<int>(std::lround(y0));
+        int ix1 = static_cast<int>(std::lround(x1));
+        int iy1 = static_cast<int>(std::lround(y1));
+        int dx = std::abs(ix1 - ix0), sx = (ix0 < ix1) ? 1 : -1;
+        int dy = -std::abs(iy1 - iy0), sy = (iy0 < iy1) ? 1 : -1;
+        int err = dx + dy;
+        while (true) {
+            RECT sq = ClampRect(RECT{ ix0 - halfLo, iy0 - halfLo, ix0 + halfHi + 1, iy0 + halfHi + 1 });
+            for (int y = sq.top; y < sq.bottom; ++y) {
+                size_t rowOff = static_cast<size_t>(y) * m_width;
+                for (int x = sq.left; x < sq.right; ++x) {
+                    uint32_t orig = m_strokeActive ? m_strokeSnapshot[rowOff + x] : m_pixels[rowOff + x];
+                    if (ColorWithinTolerance(orig, targetColor, maxDiffSq)) {
+                        m_pixels[rowOff + x] = replaceColor;
+                        if (m_strokeActive) m_strokeCoverage[rowOff + x] = 255;
+                    }
+                }
+            }
+            if (ix0 == ix1 && iy0 == iy1) break;
+            int e2 = 2 * err;
+            if (e2 >= dy) { err += dy; ix0 += sx; }
+            if (e2 <= dx) { err += dx; iy0 += sy; }
+        }
+    }
+
+    if (m_strokeActive) ExpandStrokeBounds(c.left, c.top, c.right, c.bottom);
+    MarkDirty(c.left, c.top, c.right, c.bottom);
+}
+
+void Canvas::DrawColorReplaceCurve(float ax, float ay, float cx, float cy, float bx, float by,
+                                   float diameter, bool round, uint32_t targetColor, uint32_t replaceColor, int tolerancePercent) {
+    int steps = ComputeCurveSteps(ax, ay, cx, cy, bx, by, std::clamp(diameter * 0.25f, 2.0f, 5.0f));
+    float px = ax, py = ay;
+    for (int i = 1; i <= steps; ++i) {
+        float t = static_cast<float>(i) / static_cast<float>(steps);
+        float u = 1.0f - t;
+        float nx = u * u * ax + 2.0f * u * t * cx + t * t * bx;
+        float ny = u * u * ay + 2.0f * u * t * cy + t * t * by;
+        DrawColorReplaceSegment(px, py, nx, ny, diameter, round, targetColor, replaceColor, tolerancePercent);
+        px = nx;
+        py = ny;
+    }
+}
+
 bool Canvas::FloodFill(int startX, int startY, uint32_t fillColor, int tolerancePercent,
                        RECT& outDirtyRect, std::vector<uint32_t>& outBefore, std::vector<uint32_t>& outAfter) {
     if (startX < 0 || startY < 0 || startX >= static_cast<int>(m_width) || startY >= static_cast<int>(m_height)) {
@@ -823,6 +930,245 @@ void Canvas::InvertColors() {
         p = Pixel::MakeBgra(r, g, b, a);
     }
     MarkAllDirty();
+}
+
+bool Canvas::TrimTransparent() {
+    if (IsEmpty()) return false;
+    int minX = static_cast<int>(m_width);
+    int minY = static_cast<int>(m_height);
+    int maxX = -1;
+    int maxY = -1;
+
+    for (uint32_t y = 0; y < m_height; ++y) {
+        const uint32_t* row = m_pixels.data() + static_cast<size_t>(y) * m_width;
+        for (uint32_t x = 0; x < m_width; ++x) {
+            if (Pixel::A(row[x]) > 0) {
+                int ix = static_cast<int>(x);
+                int iy = static_cast<int>(y);
+                if (ix < minX) minX = ix;
+                if (ix > maxX) maxX = ix;
+                if (iy < minY) minY = iy;
+                if (iy > maxY) maxY = iy;
+            }
+        }
+    }
+
+    if (maxX < minX || maxY < minY) return false;
+    if (minX == 0 && minY == 0 &&
+        maxX == static_cast<int>(m_width) - 1 &&
+        maxY == static_cast<int>(m_height) - 1) {
+        return false;
+    }
+    return Crop(RECT{ minX, minY, maxX + 1, maxY + 1 });
+}
+
+void Canvas::GrayscaleBuffer(std::vector<uint32_t>& buf) {
+    for (auto& p : buf) {
+        uint8_t a = Pixel::A(p);
+        if (a == 0) continue;
+        uint8_t lum = static_cast<uint8_t>((54u * Pixel::R(p) + 183u * Pixel::G(p) + 19u * Pixel::B(p) + 128u) >> 8);
+        p = Pixel::MakeBgra(lum, lum, lum, a);
+    }
+}
+
+void Canvas::ConvertToGrayscale() {
+    if (IsEmpty()) return;
+    GrayscaleBuffer(m_pixels);
+    MarkAllDirty();
+}
+
+void Canvas::BrightnessContrastBuffer(std::vector<uint32_t>& buf, int brightness, int contrast) {
+    brightness = std::clamp(brightness, -100, 100);
+    contrast = std::clamp(contrast, -100, 100);
+    if (brightness == 0 && contrast == 0) return;
+
+    float bOff = brightness * 2.55f;
+    float c = contrast * 2.55f;
+    float factor = (259.0f * (c + 255.0f)) / (255.0f * (259.0f - c));
+
+    uint8_t lut[256];
+    for (int i = 0; i < 256; ++i) {
+        float v = factor * (static_cast<float>(i) - 128.0f) + 128.0f + bOff;
+        lut[i] = static_cast<uint8_t>(std::clamp(v + 0.5f, 0.0f, 255.0f));
+    }
+
+    for (auto& p : buf) {
+        uint8_t a = Pixel::A(p);
+        if (a == 0) continue;
+        p = Pixel::MakeBgra(lut[Pixel::R(p)], lut[Pixel::G(p)], lut[Pixel::B(p)], a);
+    }
+}
+
+void Canvas::AdjustBrightnessContrast(int brightness, int contrast) {
+    if (IsEmpty()) return;
+    BrightnessContrastBuffer(m_pixels, brightness, contrast);
+    MarkAllDirty();
+}
+
+void Canvas::PixelateBuffer(std::vector<uint32_t>& buf, int w, int h, int blockSize) {
+    if (w <= 0 || h <= 0 || buf.size() != static_cast<size_t>(w) * h) return;
+    blockSize = std::clamp(blockSize, 2, 128);
+
+    for (int by = 0; by < h; by += blockSize) {
+        int yEnd = std::min(h, by + blockSize);
+        for (int bx = 0; bx < w; bx += blockSize) {
+            int xEnd = std::min(w, bx + blockSize);
+            uint64_t sumR = 0, sumG = 0, sumB = 0, sumA = 0, count = 0;
+            for (int y = by; y < yEnd; ++y) {
+                const uint32_t* row = buf.data() + static_cast<size_t>(y) * w;
+                for (int x = bx; x < xEnd; ++x) {
+                    uint32_t p = row[x];
+                    uint32_t a = Pixel::A(p);
+                    sumR += static_cast<uint64_t>(Pixel::R(p)) * a;
+                    sumG += static_cast<uint64_t>(Pixel::G(p)) * a;
+                    sumB += static_cast<uint64_t>(Pixel::B(p)) * a;
+                    sumA += a;
+                    ++count;
+                }
+            }
+            uint32_t blockCol = 0u;
+            if (count > 0 && sumA > 0) {
+                uint8_t outA = static_cast<uint8_t>(std::min<uint64_t>(255, (sumA + count / 2) / count));
+                if (outA > 0) {
+                    uint8_t outR = static_cast<uint8_t>(std::min<uint64_t>(255, (sumR + sumA / 2) / sumA));
+                    uint8_t outG = static_cast<uint8_t>(std::min<uint64_t>(255, (sumG + sumA / 2) / sumA));
+                    uint8_t outB = static_cast<uint8_t>(std::min<uint64_t>(255, (sumB + sumA / 2) / sumA));
+                    blockCol = Pixel::MakeBgra(outR, outG, outB, outA);
+                }
+            }
+            for (int y = by; y < yEnd; ++y) {
+                uint32_t* row = buf.data() + static_cast<size_t>(y) * w;
+                for (int x = bx; x < xEnd; ++x) row[x] = blockCol;
+            }
+        }
+    }
+}
+
+void Canvas::PixelateRect(const RECT& rc, int blockSize) {
+    RECT c = ClampRect(rc);
+    int w = c.right - c.left;
+    int h = c.bottom - c.top;
+    if (w <= 0 || h <= 0) return;
+    std::vector<uint32_t> patch;
+    CopyRegion(c, patch);
+    PixelateBuffer(patch, w, h, blockSize);
+    WriteRegionRaw(c, patch);
+}
+
+void Canvas::BlurBuffer(std::vector<uint32_t>& buf, int w, int h, int radius) {
+    if (w <= 0 || h <= 0 || buf.size() != static_cast<size_t>(w) * h) return;
+    radius = std::clamp(radius, 1, 32);
+
+    struct Premult { uint32_t r, g, b, a; };
+    std::vector<Premult> src(buf.size()), tmp(buf.size());
+    for (size_t i = 0; i < buf.size(); ++i) {
+        uint32_t p = buf[i];
+        uint32_t a = Pixel::A(p);
+        src[i] = Premult{ Pixel::R(p) * a, Pixel::G(p) * a, Pixel::B(p) * a, a };
+    }
+
+    // 2 iterations of separable H + V box blur for smooth Gaussian-like quality
+    for (int iter = 0; iter < 2; ++iter) {
+        // Horizontal pass: src -> tmp
+        for (int y = 0; y < h; ++y) {
+            const Premult* sRow = src.data() + static_cast<size_t>(y) * w;
+            Premult* dRow = tmp.data() + static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                int x0 = std::max(0, x - radius);
+                int x1 = std::min(w - 1, x + radius);
+                uint32_t cnt = static_cast<uint32_t>(x1 - x0 + 1);
+                uint64_t sr = 0, sg = 0, sb = 0, sa = 0;
+                for (int k = x0; k <= x1; ++k) {
+                    sr += sRow[k].r; sg += sRow[k].g; sb += sRow[k].b; sa += sRow[k].a;
+                }
+                dRow[x] = Premult{
+                    static_cast<uint32_t>((sr + cnt / 2) / cnt),
+                    static_cast<uint32_t>((sg + cnt / 2) / cnt),
+                    static_cast<uint32_t>((sb + cnt / 2) / cnt),
+                    static_cast<uint32_t>((sa + cnt / 2) / cnt)
+                };
+            }
+        }
+        // Vertical pass: tmp -> src
+        for (int y = 0; y < h; ++y) {
+            int y0 = std::max(0, y - radius);
+            int y1 = std::min(h - 1, y + radius);
+            uint32_t cnt = static_cast<uint32_t>(y1 - y0 + 1);
+            Premult* dRow = src.data() + static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                uint64_t sr = 0, sg = 0, sb = 0, sa = 0;
+                for (int k = y0; k <= y1; ++k) {
+                    const Premult& pm = tmp[static_cast<size_t>(k) * w + x];
+                    sr += pm.r; sg += pm.g; sb += pm.b; sa += pm.a;
+                }
+                dRow[x] = Premult{
+                    static_cast<uint32_t>((sr + cnt / 2) / cnt),
+                    static_cast<uint32_t>((sg + cnt / 2) / cnt),
+                    static_cast<uint32_t>((sb + cnt / 2) / cnt),
+                    static_cast<uint32_t>((sa + cnt / 2) / cnt)
+                };
+            }
+        }
+    }
+
+    for (size_t i = 0; i < buf.size(); ++i) {
+        uint32_t a = std::min<uint32_t>(255, src[i].a);
+        if (a == 0) {
+            buf[i] = 0u;
+        } else {
+            uint8_t r = static_cast<uint8_t>(std::min<uint32_t>(255, (src[i].r + a / 2) / a));
+            uint8_t g = static_cast<uint8_t>(std::min<uint32_t>(255, (src[i].g + a / 2) / a));
+            uint8_t b = static_cast<uint8_t>(std::min<uint32_t>(255, (src[i].b + a / 2) / a));
+            buf[i] = Pixel::MakeBgra(r, g, b, static_cast<uint8_t>(a));
+        }
+    }
+}
+
+void Canvas::BoxBlurRect(const RECT& rc, int radius) {
+    RECT c = ClampRect(rc);
+    int w = c.right - c.left;
+    int h = c.bottom - c.top;
+    if (w <= 0 || h <= 0) return;
+    std::vector<uint32_t> patch;
+    CopyRegion(c, patch);
+    BlurBuffer(patch, w, h, radius);
+    WriteRegionRaw(c, patch);
+}
+
+void Canvas::BuildPolygonMask(int boxX, int boxY, int boxW, int boxH,
+                              const std::vector<POINT>& poly, std::vector<uint8_t>& outMask) {
+    if (boxW <= 0 || boxH <= 0) { outMask.clear(); return; }
+    outMask.assign(static_cast<size_t>(boxW) * boxH, 0);
+    if (poly.size() < 3) return;
+
+    std::vector<float> nodes;
+    nodes.reserve(poly.size());
+    const size_t n = poly.size();
+
+    for (int ry = 0; ry < boxH; ++ry) {
+        float py = static_cast<float>(boxY + ry) + 0.5f;
+        nodes.clear();
+        size_t j = n - 1;
+        for (size_t i = 0; i < n; ++i) {
+            float yi = static_cast<float>(poly[i].y) + 0.5f;
+            float yj = static_cast<float>(poly[j].y) + 0.5f;
+            if ((yi < py && yj >= py) || (yj < py && yi >= py)) {
+                float xi = static_cast<float>(poly[i].x) + 0.5f;
+                float xj = static_cast<float>(poly[j].x) + 0.5f;
+                nodes.push_back(xi + (py - yi) / (yj - yi) * (xj - xi));
+            }
+            j = i;
+        }
+        std::sort(nodes.begin(), nodes.end());
+        uint8_t* row = outMask.data() + static_cast<size_t>(ry) * boxW;
+        for (size_t k = 0; k + 1 < nodes.size(); k += 2) {
+            int xStart = std::max(0, static_cast<int>(std::ceil(nodes[k] - 0.5f)) - boxX);
+            int xEnd   = std::min(boxW - 1, static_cast<int>(std::floor(nodes[k + 1] - 0.5f)) - boxX);
+            for (int rx = xStart; rx <= xEnd; ++rx) {
+                row[rx] = 255;
+            }
+        }
+    }
 }
 
 void Canvas::ExtractPremultipliedRect(const RECT& rc, std::vector<uint32_t>& out) const {

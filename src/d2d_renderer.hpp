@@ -45,6 +45,8 @@ enum class UiHitId : int {
     CtxFontCycle,
     CtxSizeMinus,
     CtxSizePlus,
+    FontDropList,
+    FontDropItem,
     // Colors
     ColorSlot1,
     ColorSlot2,
@@ -76,10 +78,14 @@ enum class UiHitId : int {
     CanvasHandle,
     // Selection resize handles (itemIndex 0..7)
     SelHandle,
+    // Interactive post-draw shape handles (0..7 bbox, 8 move, 10..13 endpoints/control pts)
+    ShapeHandle,
     // Color picker popover
-    PickerCard, PickerClose, PickerSv, PickerHue, PickerAlpha, PickerHexBox, PickerApply,
+    PickerCard, PickerClose, PickerSv, PickerHue, PickerAlpha, PickerHexBox,
+    PickerRBox, PickerGBox, PickerBBox, PickerABox, PickerApply,
     // New canvas modal
-    NewCard, NewClose, NewWBox, NewHBox, NewPreset, NewBgWhite, NewBgTrans, NewCreate,
+    NewCard, NewClose, NewWBox, NewWUp, NewWDown, NewHBox, NewHUp, NewHDown,
+    NewPreset, NewBgWhite, NewBgTrans, NewCreate,
     // Resize modal
     ResizeCard, ResizeClose, ResizeModeImage, ResizeModeCanvas, ResizeUnitPx, ResizeUnitPct,
     ResizeWBox, ResizeWUp, ResizeWDown, ResizeHBox, ResizeHUp, ResizeHDown,
@@ -94,7 +100,9 @@ enum class UiHitId : int {
     PrtMarginNorm, PrtMarginNarr, PrtMarginNone, PrtCopiesMinus, PrtCopiesPlus,
     PrtSysDlg, PrtExecute,
     // Recent modal
-    RecCard, RecClose, RecItem,
+    RecCard, RecClose, RecItem, RecClear, RecPrune,
+    // Brightness / Contrast modal
+    BcCard, BcClose, BcBriSlider, BcBriMinus, BcBriPlus, BcConSlider, BcConMinus, BcConPlus, BcReset, BcApply,
     // Help modal
     HelpCard, HelpClose
 };
@@ -113,6 +121,7 @@ enum class ActiveModal : int {
     Export,
     Print,
     Recent,
+    AdjustBC,
     Help
 };
 
@@ -120,6 +129,9 @@ struct ColorPickerState {
     ColorHsva hsva;
     std::wstring hexBuffer;
     bool editingHex = false;
+    int activeRgbaField = 0; // 0 none, 1 R, 2 G, 3 B, 4 A
+    bool selectAll = false;
+    std::wstring rgbaBuffer;
     int draggingPart = 0; // 0 none, 1 SV, 2 Hue, 3 Alpha
 };
 
@@ -128,6 +140,7 @@ struct NewCanvasModalState {
     uint32_t height = 720;
     bool transparentBg = false;
     int activeField = 0; // 0 none, 1 width, 2 height
+    bool selectAll = false;
     std::wstring editBuffer;
 };
 
@@ -165,6 +178,14 @@ struct RenderState {
     bool isModified = false;
     bool showGrid = false;
     bool showRulers = false;
+    bool fullScreen = false;
+    bool sourceFormatIsWebp = false;
+    bool fontDropdownOpen = false;
+    int fontDropdownScroll = 0;
+    int bcBrightness = 0;
+    int bcContrast = 0;
+    bool bcDraggingBri = false;
+    bool bcDraggingCon = false;
     float zoom = 1.0f;
     float panX = 0.0f;
     float panY = 0.0f;
@@ -211,7 +232,9 @@ public:
     void SyncCanvasBitmap(Canvas& canvas);
     void InvalidateCanvasBitmap() { m_canvasBitmap.Reset(); }
     void SetRulersVisible(bool v) { m_showRulers = v; }
+    void SetFullScreen(bool v) { m_fullScreen = v; }
     int MeasureTextHeight(const TextEditorState& ed) const;
+    size_t HitTestTextCaret(const TextEditorState& ed, float localX, float localY) const;
 
     void Render(Canvas& canvas, const ToolState& tools, RenderState& state);
 
@@ -265,6 +288,7 @@ private:
     ComPtr<ID2D1Bitmap1> m_colorWheelBitmap;
 
     bool m_showRulers = false;
+    bool m_fullScreen = false;
     ScrollBarMetrics m_scrollH;
     ScrollBarMetrics m_scrollV;
 
@@ -302,6 +326,7 @@ private:
 
     void RenderMenuBar(const RenderState& state, const ThemeColors& th);
     void RenderRibbon(const Canvas& canvas, const ToolState& tools, const RenderState& state, const ThemeColors& th);
+    void RenderFontDropdown(const ToolState& tools, const RenderState& state, const ThemeColors& th);
     void RenderViewport(Canvas& canvas, const ToolState& tools, const RenderState& state, const ThemeColors& th);
     void RenderRulers(const Canvas& canvas, const RenderState& state, const ThemeColors& th);
     void RenderScrollbars(const Canvas& canvas, const RenderState& state, const ThemeColors& th);
@@ -314,5 +339,6 @@ private:
     void RenderExportModal(const Canvas& canvas, const RenderState& state, const ThemeColors& th);
     void RenderPrintModal(const Canvas& canvas, const RenderState& state, const ThemeColors& th);
     void RenderRecentModal(const RenderState& state, const ThemeColors& th);
+    void RenderAdjustBCModal(const RenderState& state, const ThemeColors& th);
     void RenderHelpModal(const RenderState& state, const ThemeColors& th);
 };

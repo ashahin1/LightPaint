@@ -58,12 +58,31 @@ private:
     bool m_strokeMoved = false;
 
     int m_draggingSliderIdx = -1; // -1 none, 0..2 ctx slider, 10 status zoom slider
+    UiHitId m_heldSpinId = UiHitId::None;
+    int m_spinRepeatDelayTicks = 0;
+
     bool m_draggingSelMove = false;
     bool m_draggingSelCreate = false;
+    bool m_draggingLasso = false;
     int m_selDragStartX = 0, m_selDragStartY = 0;
     int m_selOrigX = 0, m_selOrigY = 0;
     int m_selResizeHandle = -1;
     RECT m_selOrigRect = { 0, 0, 0, 0 };
+
+    int m_shapeDragHandle = -1;
+    float m_shapeDragStartX = 0.0f;
+    float m_shapeDragStartY = 0.0f;
+    ShapePreview m_shapeOrig;
+
+    bool m_penActive = false;
+    float m_penPressure = 1.0f;
+
+    WINDOWPLACEMENT m_prevPlacement = { sizeof(WINDOWPLACEMENT) };
+    LONG_PTR m_prevStyle = 0;
+    LONG_PTR m_prevExStyle = 0;
+
+    std::vector<uint32_t> m_bcBackupPixels;
+    bool m_bcOnSelection = false;
 
     int m_canvasResizeHandle = -1;
     int m_canvasResizeStartX = 0, m_canvasResizeStartY = 0;
@@ -87,9 +106,14 @@ private:
     // Document operations
     void NewDocument(uint32_t w, uint32_t h, bool transparentBg);
     void NewFromClipboard();
+    void CaptureScreen();
     void OpenFileDialog();
+    void InsertImageDialog();
+    bool InsertImageFromFile(const std::wstring& path);
+    void PlaceFloatingImage(uint32_t pw, uint32_t ph, std::vector<uint32_t>&& pix);
     bool LoadFile(const std::wstring& path);
     void SaveDocument(bool forceSaveAs);
+    void SetAsDesktopWallpaper();
     void OpenExportModal();
     void UpdateExportEstimate();
     void ExecuteExportSave();
@@ -97,6 +121,8 @@ private:
     // Editing & History
     void DoUndo();
     void DoRedo();
+    void CommitPendingShape();
+    void SyncPendingShapeStyle();
     void CommitFloatingSelection();
     void CancelFloatingSelection();
     void LiftFloatingSelectionIfNeeded();
@@ -113,9 +139,14 @@ private:
     void SelectTool(ToolType next);
     void AdjustActiveToolSize(int delta);
     void ToggleRulers();
+    void ToggleFullScreen();
+    void SaveRecentColors();
 
-    // Image transforms with full Undo snapshot
+    // Image transforms & filters
     void PushFullAndTransform(const std::function<void()>& fn);
+    void ApplyFilterToSelectionOrCanvas(const std::function<void(std::vector<uint32_t>&, int, int)>& selFn,
+                                        const std::function<void()>& canvasFn);
+    void TrimTransparentBorders();
     void ClearCanvas(uint32_t fillBgra);
 
     // Modal openers & handlers
@@ -124,6 +155,7 @@ private:
     void OpenResizeModal();
     void OpenPrintModal();
     void OpenRecentModal();
+    void OpenAdjustBCModal();
     void OpenHelpModal();
     void CloseModal();
 
@@ -131,7 +163,10 @@ private:
     void UpdateContextSlider(POINT pt, int idx);
     void UpdateStatusZoomSlider(POINT pt);
     void UpdateExportQualitySlider(POINT pt);
+    void UpdateAdjustBCPreview();
+    void UpdateAdjustBCSlider(POINT pt, bool isContrast);
     void UpdateScrollFromPoint(POINT pt, int axis);
+    bool TriggerRepeatableButton(UiHitId id);
     void ClampPan();
     bool HandleSetCursor();
 

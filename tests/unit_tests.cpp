@@ -3,6 +3,7 @@
 #include "history.hpp"
 #include "image_io.hpp"
 #include "tools.hpp"
+#include "settings.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -311,6 +312,147 @@ static void TestStage5Upgrades() {
     CHECK(!hm.IsAtSavedState(), "After pushing new patch from saved state, history is dirty");
 }
 
+static void TestStage6V12Features() {
+    // 1. TrimTransparent crops tight around non-transparent content
+    Canvas tc;
+    tc.Create(20, 20, 0x00000000u);
+    CHECK(!tc.TrimTransparent(), "TrimTransparent on empty transparent canvas is no-op");
+    uint32_t pA = Pixel::MakeBgra(250, 40, 60, 255);
+    uint32_t pB = Pixel::MakeBgra(40, 180, 250, 128);
+    tc.SetPixelRaw(5, 6, pA);
+    tc.SetPixelRaw(12, 14, pB);
+    CHECK(tc.TrimTransparent(), "TrimTransparent crops outer transparent borders");
+    CHECK(tc.GetWidth() == 8 && tc.GetHeight() == 9, "TrimTransparent tight bounds 8x9");
+    CHECK(tc.GetPixel(0, 0) == pA, "TrimTransparent top-left pixel preserved");
+    CHECK(tc.GetPixel(7, 8) == pB, "TrimTransparent bottom-right semi-transparent pixel preserved");
+    CHECK(!tc.TrimTransparent(), "Second TrimTransparent is already tight (returns false)");
+
+    // 2. Grayscale & Brightness/Contrast preserve alpha channel
+    Canvas fc;
+    fc.Create(4, 1, 0x00000000u);
+    fc.SetPixelRaw(0, 0, Pixel::MakeBgra(255, 0, 0, 200));   // pure red, alpha 200
+    fc.SetPixelRaw(1, 0, Pixel::MakeBgra(0, 255, 0, 255));   // pure green
+    fc.SetPixelRaw(2, 0, Pixel::MakeBgra(100, 100, 100, 0)); // transparent
+    fc.ConvertToGrayscale();
+    uint32_t g0 = fc.GetPixel(0, 0);
+    uint32_t g1 = fc.GetPixel(1, 0);
+    CHECK(Pixel::R(g0) == Pixel::G(g0) && Pixel::G(g0) == Pixel::B(g0), "Grayscale equalizes R=G=B");
+    CHECK(Pixel::A(g0) == 200, "Grayscale preserves partial alpha=200");
+    CHECK(Pixel::R(g1) > Pixel::R(g0) + 80, "BT.709 green luminance exceeds red luminance");
+    CHECK(Pixel::A(fc.GetPixel(2, 0)) == 0, "Grayscale leaves transparent pixel alpha=0");
+
+    uint8_t beforeBri = Pixel::R(g0);
+    fc.AdjustBrightnessContrast(35, 20);
+    CHECK(Pixel::R(fc.GetPixel(0, 0)) > beforeBri + 15, "Brightness/Contrast brightens midtone");
+    CHECK(Pixel::A(fc.GetPixel(0, 0)) == 200, "Brightness/Contrast preserves alpha");
+    CHECK(fc.GetPixel(2, 0) == Pixel::MakeBgra(100, 100, 100, 0), "Brightness/Contrast leaves alpha=0 pixel untouched");
+
+    // 3. Pixelate & BoxBlur
+    Canvas pb;
+    pb.Create(16, 16, Pixel::MakeBgra(0, 0, 0, 255));
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x)
+            pb.SetPixelRaw(x, y, ((x + y) & 1) ? Pixel::MakeBgra(200, 100, 0, 255) : Pixel::MakeBgra(0, 100, 200, 255));
+    pb.PixelateRect(RECT{ 0, 0, 8, 8 }, 8);
+    CHECK(pb.GetPixel(0, 0) == pb.GetPixel(7, 7), "Pixelate 8x8 block produces uniform block color");
+    CHECK(std::abs(int(Pixel::R(pb.GetPixel(3, 3))) - 100) <= 3, "Pixelate averages block R channel ~100");
+
+    Canvas bl;
+    bl.Create(21, 21, 0x00000000u);
+    bl.SetPixelRaw(10, 10, Pixel::MakeBgra(255, 255, 255, 255));
+    bl.BoxBlurRect(bl.FullRect(), 2);
+    CHECK(Pixel::A(bl.GetPixel(10, 10)) > 0 && Pixel::A(bl.GetPixel(10, 10)) < 50, "BoxBlur spreads single opaque pixel smoothly");
+    CHECK(Pixel::A(bl.GetPixel(11, 10)) > 0, "BoxBlur reaches neighbor pixel");
+    CHECK(Pixel::R(bl.GetPixel(10, 10)) >= 245, "Premultiplied BoxBlur preserves white RGB without dark fringe");
+
+    // 4. Right-click Color-Replacer Eraser
+    Canvas cr;
+    uint32_t targetRed = Pixel::MakeBgra(220, 30, 30, 255);
+    uint32_t replBlue  = Pixel::MakeBgra(30, 90, 240, 255);
+    uint32_t keepGreen = Pixel::MakeBgra(20, 200, 60, 255);
+    cr.Create(32, 32, targetRed);
+    for (int x = 0; x < 32; ++x) cr.SetPixelRaw(x, 16, keepGreen);
+    RECT dr = {};
+    std::vector<uint32_t> b, a;
+    cr.BeginStroke(false);
+    cr.DrawColorReplaceSegment(4.0f, 16.0f, 28.0f, 16.0f, 12.0f, true, targetRed, replBlue, 10);
+    CHECK(cr.EndStroke(dr, b, a), "DrawColorReplaceSegment produces undo patch");
+    CHECK(cr.GetPixel(16, 14) == replBlue, "Color-Replacer replaces matching Color 1 with Color 2");
+    CHECK(cr.GetPixel(16, 16) == keepGreen, "Color-Replacer leaves unrelated green pixels untouched");
+
+    // 5. Free-form Lasso Polygon Mask (even-odd scanline fill)
+    std::vector<POINT> tri = { { 2, 2 }, { 18, 2 }, { 10, 18 } };
+    std::vector<uint8_t> mask;
+    Canvas::BuildPolygonMask(0, 0, 20, 20, tri, mask);
+    CHECK(mask.size() == 400, "BuildPolygonMask allocates 20x20 mask");
+    CHECK(mask[6 * 20 + 10] == 255, "Polygon interior (10,6) is inside mask");
+    CHECK(mask[18 * 20 + 2] == 0, "Polygon exterior (2,18) is outside mask");
+
+    // 6. Direct2D Shape Rasterization for Curve & Polygon + DirectWrite System Font Enumeration
+    ComPtr<ID2D1Factory1> d2dFactory;
+    D2D1_FACTORY_OPTIONS fo = {};
+    if (SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &fo,
+                                    reinterpret_cast<void**>(d2dFactory.GetAddressOf())))) {
+        Canvas sc;
+        sc.Create(64, 64, 0x00000000u);
+        ShapePreview cp;
+        cp.active = true;
+        cp.tool = ToolType::Curve;
+        cp.x0 = 6.0f;  cp.y0 = 52.0f;
+        cp.x1 = 58.0f; cp.y1 = 52.0f;
+        cp.cx1 = 20.0f; cp.cy1 = 6.0f;
+        cp.cx2 = 44.0f; cp.cy2 = 6.0f;
+        cp.strokeColor = Pixel::MakeBgra(255, 120, 0, 255);
+        cp.strokeWidth = 4.0f;
+        cp.antiAlias = true;
+        CHECK(ImageIO::RasterizeShape(d2dFactory.Get(), sc, cp, dr, b, a), "RasterizeShape Curve succeeds");
+        // Cubic Bezier apex at t=0.5: y = 0.125*52 + 0.375*6 + 0.375*6 + 0.125*52 = 17.5
+        CHECK(Pixel::A(sc.GetPixel(32, 18)) > 180, "Cubic Curve passes through arch apex ~(32,18)");
+        CHECK(Pixel::A(sc.GetPixel(32, 52)) == 0, "Cubic Curve does not draw flat chord at (32,52)");
+
+        sc.Create(64, 64, 0x00000000u);
+        ShapePreview pp;
+        pp.active = true;
+        pp.tool = ToolType::Polygon;
+        pp.buildingPolygon = false;
+        pp.polyPoints = { { 10.0f, 10.0f }, { 54.0f, 10.0f }, { 54.0f, 54.0f }, { 10.0f, 54.0f } };
+        pp.style = ShapeStyle::OutlineAndFill;
+        pp.strokeColor = Pixel::MakeBgra(0, 0, 0, 255);
+        pp.fillColor = Pixel::MakeBgra(0, 200, 120, 255);
+        pp.strokeWidth = 2.0f;
+        CHECK(ImageIO::RasterizeShape(d2dFactory.Get(), sc, pp, dr, b, a), "RasterizeShape Polygon succeeds");
+        CHECK(sc.GetPixel(32, 32) == Pixel::MakeBgra(0, 200, 120, 255), "Closed Polygon fills interior");
+    }
+
+    ComPtr<IDWriteFactory> dw;
+    if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                      reinterpret_cast<IUnknown**>(dw.GetAddressOf())))) {
+        const auto& fonts = ToolState::GetSystemFontFamilies(dw.Get());
+        CHECK(fonts.size() >= 10, "GetSystemFontFamilies enumerates installed system fonts");
+    }
+
+    // 7. Settings INI round-trip (recentColors, flags, recentFiles)
+    std::wstring iniPath = L"bin\\obj_test\\unit_test_settings.ini";
+    AppSettings sOut;
+    sOut.themeMode = ThemeMode::Dark;
+    sOut.pencilAntiAlias = true;
+    sOut.eyedropperAutoReturn = false;
+    sOut.recentColors = { 0xFF112233u, 0x80AABBCCu };
+    sOut.AddRecentFile(L"C:\\test\\sample.png");
+    CHECK(sOut.SaveToFile(iniPath), "AppSettings::SaveToFile succeeds");
+
+    AppSettings sIn;
+    sIn.LoadFromFile(iniPath);
+    CHECK(sIn.themeMode == ThemeMode::Dark, "Settings round-trip themeMode");
+    CHECK(sIn.pencilAntiAlias == true, "Settings round-trip pencilAntiAlias");
+    CHECK(sIn.eyedropperAutoReturn == false, "Settings round-trip eyedropperAutoReturn");
+    CHECK(sIn.recentColors.size() == 2 && sIn.recentColors[0] == 0xFF112233u && sIn.recentColors[1] == 0x80AABBCCu,
+          "Settings round-trip recentColors");
+    CHECK(sIn.recentFiles.size() == 1 && sIn.recentFiles[0] == L"C:\\test\\sample.png",
+          "Settings round-trip recentFiles");
+    DeleteFileW(iniPath.c_str());
+}
+
 int main() {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(hr)) {
@@ -324,6 +466,7 @@ int main() {
     TestImageIOAndWebP();
     TestStage2Upgrades();
     TestStage5Upgrades();
+    TestStage6V12Features();
 
     CoUninitialize();
 

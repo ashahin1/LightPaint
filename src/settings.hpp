@@ -18,6 +18,7 @@ struct AppSettings {
     bool pencilAntiAlias = false;
     bool eyedropperAutoReturn = true;
     std::vector<std::wstring> recentFiles;
+    std::vector<uint32_t> recentColors;
 
     int windowX = CW_USEDEFAULT;
     int windowY = CW_USEDEFAULT;
@@ -26,10 +27,15 @@ struct AppSettings {
     bool maximized = false;
 
     static constexpr size_t kMaxRecentFiles = 10;
+    static constexpr size_t kMaxRecentColors = 6;
 
     void AddRecentFile(const std::wstring& path);
     void Load();
     void Save() const;
+    bool LoadFromFile(const std::wstring& filePath);
+    bool SaveToFile(const std::wstring& filePath) const;
 
+    static bool IsPortableMode();
+    static std::wstring GetActiveSettingsDir();
     static std::wstring GetSettingsFilePath();
 };

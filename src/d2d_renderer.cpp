@@ -328,9 +328,35 @@ void D2DRenderer::SyncCanvasBitmap(Canvas& canvas) {
 
 D2D1_RECT_F D2DRenderer::GetViewportRect() const {
     float rSz = m_showRulers ? GetRulerSize() : 0.0f;
-    float top = GetMenuBarHeight() + GetRibbonHeight() + rSz;
-    float bot = std::max(top + 10.0f, static_cast<float>(m_height) - GetStatusBarHeight());
+    float top = (m_fullScreen ? 0.0f : (GetMenuBarHeight() + GetRibbonHeight())) + rSz;
+    float bot = std::max(top + 10.0f, static_cast<float>(m_height) - (m_fullScreen ? 0.0f : GetStatusBarHeight()));
     return D2D1::RectF(rSz, top, static_cast<float>(m_width), bot);
+}
+
+size_t D2DRenderer::HitTestTextCaret(const TextEditorState& ed, float localX, float localY) const {
+    if (!m_dwriteFactory || ed.text.empty()) return 0;
+    ComPtr<IDWriteTextFormat> tf;
+    DWRITE_FONT_WEIGHT fw = ed.bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
+    DWRITE_FONT_STYLE fs = ed.italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
+    if (FAILED(m_dwriteFactory->CreateTextFormat(ed.fontFamily.c_str(), nullptr, fw, fs,
+                                                 DWRITE_FONT_STRETCH_NORMAL, ed.fontSize, L"", &tf))) {
+        return ed.caretPos;
+    }
+    tf->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(m_dwriteFactory->CreateTextLayout(ed.text.c_str(), static_cast<UINT32>(ed.text.size()),
+                                                 tf.Get(), static_cast<float>(std::max(1, ed.w)),
+                                                 static_cast<float>(std::max(1, ed.h)), &layout))) {
+        return ed.caretPos;
+    }
+    BOOL isTrailing = FALSE;
+    BOOL isInside = FALSE;
+    DWRITE_HIT_TEST_METRICS htm = {};
+    if (SUCCEEDED(layout->HitTestPoint(localX - 4.0f, localY - 2.0f, &isTrailing, &isInside, &htm))) {
+        size_t pos = static_cast<size_t>(htm.textPosition) + (isTrailing ? static_cast<size_t>(htm.length) : 0);
+        return std::min(pos, ed.text.size());
+    }
+    return ed.caretPos;
 }
 
 int D2DRenderer::MeasureTextHeight(const TextEditorState& ed) const {
@@ -719,6 +745,38 @@ void D2DRenderer::DrawToolIcon(ToolType t, D2D1_RECT_F rc, const D2D1_COLOR_F& c
             }, col, D2D1::ColorF(0, 0, 0, 0), 0.0f);
             break;
         }
+        case ToolType::Curve: {
+            // Smooth S-bezier curve with endpoints and subtle control handle
+            drawPath([](ID2D1GeometrySink* s) {
+                s->BeginFigure(D2D1::Point2F(4.2f, 18.8f), D2D1_FIGURE_BEGIN_HOLLOW);
+                s->AddBezier(D2D1::BezierSegment(
+                    D2D1::Point2F(4.5f, 5.2f), D2D1::Point2F(19.5f, 18.8f), D2D1::Point2F(19.8f, 5.2f)));
+                s->EndFigure(D2D1_FIGURE_END_OPEN);
+            }, D2D1::ColorF(0, 0, 0, 0), col, 2.0f);
+            SetColor(col);
+            m_d2dContext->FillEllipse(D2D1::Ellipse(D2D1::Point2F(4.2f, 18.8f), 1.9f, 1.9f), m_brush.Get());
+            m_d2dContext->FillEllipse(D2D1::Ellipse(D2D1::Point2F(19.8f, 5.2f), 1.9f, 1.9f), m_brush.Get());
+            break;
+        }
+        case ToolType::Polygon: {
+            // Crisp closed 5-vertex irregular polygon with vertex nodes
+            static const D2D1_POINT_2F kPts[5] = {
+                { 6.0f, 5.0f }, { 18.5f, 4.5f }, { 20.0f, 14.5f }, { 12.5f, 19.5f }, { 4.2f, 15.0f }
+            };
+            drawPath([](ID2D1GeometrySink* s) {
+                s->BeginFigure(D2D1::Point2F(6.0f, 5.0f), D2D1_FIGURE_BEGIN_FILLED);
+                s->AddLine(D2D1::Point2F(18.5f, 4.5f));
+                s->AddLine(D2D1::Point2F(20.0f, 14.5f));
+                s->AddLine(D2D1::Point2F(12.5f, 19.5f));
+                s->AddLine(D2D1::Point2F(4.2f, 15.0f));
+                s->EndFigure(D2D1_FIGURE_END_CLOSED);
+            }, tint, col, sw);
+            SetColor(col);
+            for (const auto& vp : kPts) {
+                m_d2dContext->FillEllipse(D2D1::Ellipse(vp, 1.4f, 1.4f), m_brush.Get());
+            }
+            break;
+        }
         case ToolType::Zoom: {
             D2D1_ELLIPSE lens = D2D1::Ellipse(D2D1::Point2F(10.2f, 10.2f), 6.1f, 6.1f);
             SetColor(tint);
@@ -822,6 +880,60 @@ void D2DRenderer::DrawShapeGeometry(const ShapePreview& p, float offX, float off
             }
             break;
         }
+        case ToolType::Curve: {
+            D2D1_POINT_2F c1 = D2D1::Point2F(offX + p.cx1 * zoom, offY + p.cy1 * zoom);
+            D2D1_POINT_2F c2 = D2D1::Point2F(offX + p.cx2 * zoom, offY + p.cy2 * zoom);
+            ComPtr<ID2D1PathGeometry> geo;
+            if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(&geo))) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(geo->Open(&sink))) {
+                    sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink->AddBezier(D2D1::BezierSegment(c1, c2, p1));
+                    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink->Close();
+                    SetColor(sc);
+                    m_d2dContext->DrawGeometry(geo.Get(), m_brush.Get(), sw);
+                }
+            }
+            break;
+        }
+        case ToolType::Polygon: {
+            if (!p.polyPoints.empty()) {
+                ComPtr<ID2D1PathGeometry> geo;
+                if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(&geo))) {
+                    ComPtr<ID2D1GeometrySink> sink;
+                    if (SUCCEEDED(geo->Open(&sink))) {
+                        D2D1_POINT_2F first = D2D1::Point2F(offX + p.polyPoints[0].x * zoom, offY + p.polyPoints[0].y * zoom);
+                        sink->BeginFigure(first, p.buildingPolygon ? D2D1_FIGURE_BEGIN_HOLLOW : D2D1_FIGURE_BEGIN_FILLED);
+                        for (size_t i = 1; i < p.polyPoints.size(); ++i) {
+                            sink->AddLine(D2D1::Point2F(offX + p.polyPoints[i].x * zoom, offY + p.polyPoints[i].y * zoom));
+                        }
+                        if (p.buildingPolygon) {
+                            sink->AddLine(D2D1::Point2F(offX + p.hoverPt.x * zoom, offY + p.hoverPt.y * zoom));
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                        } else {
+                            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        }
+                        sink->Close();
+                        if (!p.buildingPolygon && doFill && p.polyPoints.size() >= 3) {
+                            SetColor(fc);
+                            m_d2dContext->FillGeometry(geo.Get(), m_brush.Get());
+                        }
+                        if (doStroke || p.buildingPolygon) {
+                            SetColor(sc);
+                            m_d2dContext->DrawGeometry(geo.Get(), m_brush.Get(), sw);
+                        }
+                        if (p.buildingPolygon) {
+                            SetColor(D2D1::ColorF(1, 1, 1, 0.9f));
+                            m_d2dContext->FillEllipse(D2D1::Ellipse(first, 4.5f, 4.5f), m_brush.Get());
+                            SetColor(D2D1::ColorF(0.23f, 0.51f, 0.96f, 1.0f));
+                            m_d2dContext->DrawEllipse(D2D1::Ellipse(first, 4.5f, 4.5f), m_brush.Get(), 1.6f);
+                        }
+                    }
+                }
+            }
+            break;
+        }
         default: break;
     }
 
@@ -836,6 +948,7 @@ void D2DRenderer::Render(Canvas& canvas, const ToolState& tools, RenderState& st
     m_hits.clear();
     m_hoveredTooltip.clear();
     m_showRulers = state.showRulers;
+    m_fullScreen = state.fullScreen;
     {
         float maxPanX = 0.0f, maxPanY = 0.0f;
         GetMaxPan(canvas, state.zoom, maxPanX, maxPanY);
@@ -853,11 +966,22 @@ void D2DRenderer::Render(Canvas& canvas, const ToolState& tools, RenderState& st
     if (m_showRulers) {
         RenderRulers(canvas, state, th);
     }
-    RenderMenuBar(state, th);
-    RenderRibbon(canvas, tools, state, th);
-    RenderStatusBar(canvas, tools, state, th);
+    if (!m_fullScreen) {
+        RenderMenuBar(state, th);
+        RenderRibbon(canvas, tools, state, th);
+        RenderStatusBar(canvas, tools, state, th);
+        if (state.fontDropdownOpen && tools.activeTool == ToolType::Text && state.activeModal == ActiveModal::None) {
+            RenderFontDropdown(tools, state, th);
+        }
+    } else if (state.mousePt.y >= 0 && state.mousePt.y < static_cast<LONG>(44.0f * m_dpiScale)) {
+        float s = m_dpiScale;
+        D2D1_RECT_F pill = D2D1::RectF(static_cast<float>(m_width) - 188.0f * s, 10.0f * s,
+                                       static_cast<float>(m_width) - 12.0f * s, 34.0f * s);
+        DrawRoundRect(pill, 6.0f * s, D2D1::ColorF(th.cardBg.r, th.cardBg.g, th.cardBg.b, 0.88f), th.border, 1.0f);
+        DrawTextStr(L"Full Screen  (F11 / Esc)", pill, m_fmtSmall.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
 
-    if (state.activeModal == ActiveModal::None && !m_hoveredTooltip.empty()) {
+    if (state.activeModal == ActiveModal::None && !state.fontDropdownOpen && !m_hoveredTooltip.empty()) {
         RenderTooltip(th);
     }
 
@@ -868,6 +992,7 @@ void D2DRenderer::Render(Canvas& canvas, const ToolState& tools, RenderState& st
         case ActiveModal::Export:      RenderExportModal(canvas, state, th); break;
         case ActiveModal::Print:       RenderPrintModal(canvas, state, th); break;
         case ActiveModal::Recent:      RenderRecentModal(state, th); break;
+        case ActiveModal::AdjustBC:    RenderAdjustBCModal(state, th); break;
         case ActiveModal::Help:        RenderHelpModal(state, th); break;
         default: break;
     }
@@ -971,27 +1096,27 @@ void D2DRenderer::RenderRibbon(const Canvas& canvas, const ToolState& tools, con
 
     bool compact = (m_width < static_cast<UINT>(1130.0f * s));
     float x = (compact ? 6.0f : 10.0f) * s;
-    float btnW = (compact ? 29.0f : 32.0f) * s;
+    float btnW = (compact ? 27.0f : 30.0f) * s;
     float btnH = (compact ? 29.0f : 30.0f) * s;
     float gap = (compact ? 2.0f : 3.0f) * s;
     float gridTop = top + (h - (2.0f * btnH + gap)) * 0.5f;
 
     static const wchar_t* const kToolTooltips[] = {
         L"Pencil (P)", L"Brush (B)", L"Eraser (E)", L"Fill Bucket (G)", L"Color Picker (I)",
-        L"Rectangle Select (S)", L"Text (T)", L"Line (L)", L"Rectangle (U)", L"Rounded Rect (R)",
-        L"Ellipse (O)", L"Triangle (Y)", L"Arrow (A)", L"Zoom (Z)"
+        L"Select: Rect / Lasso (S)", L"Text (T)", L"Line (L)", L"Rectangle (U)", L"Rounded Rect (R)",
+        L"Ellipse (O)", L"Triangle (Y)", L"Arrow (A)", L"Curve (C)", L"Polygon (N)", L"Zoom (Z)"
     };
 
-    // 2 rows x 7 cols for all 14 tools
+    // 2 rows x 8 cols for all 16 tools
     for (int i = 0; i < static_cast<int>(ToolType::Count); ++i) {
-        int col = i % 7;
-        int row = i / 7;
+        int col = i % 8;
+        int row = i / 8;
         float bx = x + col * (btnW + gap);
         float by = gridTop + row * (btnH + gap);
         D2D1_RECT_F rc = D2D1::RectF(bx, by, bx + btnW, by + btnH);
         ToolType tt = static_cast<ToolType>(i);
         bool active = (tools.activeTool == tt);
-        bool hov = (state.activeModal == ActiveModal::None) && PtInR(state.mousePt, rc);
+        bool hov = (state.activeModal == ActiveModal::None && !state.fontDropdownOpen) && PtInR(state.mousePt, rc);
 
         DrawRoundRect(rc, 5.0f * s,
                       active ? th.controlActive : (hov ? th.controlHover : D2D1::ColorF(0, 0, 0, 0)),
@@ -1005,13 +1130,13 @@ void D2DRenderer::RenderRibbon(const Canvas& canvas, const ToolState& tools, con
         }
     }
 
-    x += 7 * (btnW + gap) + (compact ? 6.0f : 10.0f) * s;
+    x += 8 * (btnW + gap) + (compact ? 6.0f : 8.0f) * s;
     SetColor(th.border);
     m_d2dContext->DrawLine(D2D1::Point2F(x, top + 10.0f * s), D2D1::Point2F(x, top + h - 10.0f * s), m_brush.Get(), 1.0f);
-    x += (compact ? 8.0f : 12.0f) * s;
+    x += (compact ? 8.0f : 10.0f) * s;
 
     // Context tool properties panel
-    float ctxW = (compact ? 224.0f : 254.0f) * s;
+    float ctxW = (compact ? 224.0f : 250.0f) * s;
     float slMax = ctxW - (compact ? 10.0f : 18.0f) * s;
     auto labelVal = [&](float lx, float ly, const std::wstring& txt) {
         DrawTextStr(txt, D2D1::RectF(lx, ly, lx + ctxW, ly + 18.0f * s), m_fmtSmall.Get(), th.textMuted);
@@ -1071,8 +1196,8 @@ void D2DRenderer::RenderRibbon(const Canvas& canvas, const ToolState& tools, con
         float ey = top + 42.0f * s;
         smallChip(D2D1::RectF(x, ey, x + 46.0f * s, ey + 24.0f * s), L"Round", tools.eraserRound, UiHitId::CtxToggle1, 0, L"Round Eraser Tip");
         smallChip(D2D1::RectF(x + 48.0f * s, ey, x + 96.0f * s, ey + 24.0f * s), L"Square", !tools.eraserRound, UiHitId::CtxToggle1, 1, L"Square Eraser Tip");
-        smallChip(D2D1::RectF(x + 104.0f * s, ey, x + 160.0f * s, ey + 24.0f * s), L"Alpha=0", tools.eraserMode == EraserMode::Transparent, UiHitId::CtxToggle2, 0, L"Erase to Transparent");
-        smallChip(D2D1::RectF(x + 162.0f * s, ey, x + 214.0f * s, ey + 24.0f * s), L"Color 2", tools.eraserMode == EraserMode::SecondaryColor, UiHitId::CtxToggle2, 1, L"Erase to Color 2");
+        smallChip(D2D1::RectF(x + 104.0f * s, ey, x + 160.0f * s, ey + 24.0f * s), L"Alpha=0", tools.eraserMode == EraserMode::Transparent, UiHitId::CtxToggle2, 0, L"Erase to Transparent (R-Drag replaces Col 1→2)");
+        smallChip(D2D1::RectF(x + 162.0f * s, ey, x + 214.0f * s, ey + 24.0f * s), L"Color 2", tools.eraserMode == EraserMode::SecondaryColor, UiHitId::CtxToggle2, 1, L"Erase to Color 2 (R-Drag replaces Col 1→2)");
     } else if (at == ToolType::Fill) {
         wchar_t val[32]; wsprintfW(val, L"%d%%", tools.fillTolerance);
         drawInlineSlider(top + 16.0f * s, L"Toler.", tools.fillTolerance / 100.0f, val, 0);
@@ -1080,9 +1205,9 @@ void D2DRenderer::RenderRibbon(const Canvas& canvas, const ToolState& tools, con
     } else if (IsShapeTool(at)) {
         wchar_t val[32]; wsprintfW(val, L"%dpx", static_cast<int>(tools.shapeStrokeWidth + 0.5f));
         drawInlineSlider(top + 12.0f * s, L"Stroke", (tools.shapeStrokeWidth - 1.0f) / 31.0f, val, 0);
-        if (at == ToolType::Line || at == ToolType::Arrow) {
+        if (at == ToolType::Line || at == ToolType::Arrow || at == ToolType::Curve) {
             smallChip(D2D1::RectF(x, top + 42.0f * s, x + 40.0f * s, top + 66.0f * s), L"AA", tools.shapeAntiAlias, UiHitId::CtxToggle2, -1, L"Anti-Aliasing");
-            labelVal(x + 48.0f * s, top + 45.0f * s, L"Shift+Drag snaps 45°");
+            labelVal(x + 48.0f * s, top + 45.0f * s, at == ToolType::Curve ? L"Drag line, click 2 bends" : L"Shift+Drag snaps 45°");
         } else {
             smallChip(D2D1::RectF(x, top + 42.0f * s, x + 54.0f * s, top + 66.0f * s), L"Outline", tools.shapeStyle == ShapeStyle::Outline, UiHitId::CtxToggle1, 0);
             smallChip(D2D1::RectF(x + 58.0f * s, top + 42.0f * s, x + 98.0f * s, top + 66.0f * s), L"Fill", tools.shapeStyle == ShapeStyle::Fill, UiHitId::CtxToggle1, 1);
@@ -1090,13 +1215,15 @@ void D2DRenderer::RenderRibbon(const Canvas& canvas, const ToolState& tools, con
             smallChip(D2D1::RectF(x + 154.0f * s, top + 42.0f * s, x + 194.0f * s, top + 66.0f * s), L"AA", tools.shapeAntiAlias, UiHitId::CtxToggle2, -1, L"Anti-Aliasing");
         }
     } else if (at == ToolType::Select) {
-        actionBtn(D2D1::RectF(x, top + 10.0f * s, x + 44.0f * s, top + 34.0f * s), L"All", true, false, UiHitId::CtxSelectAll, L"Select All (Ctrl+A)");
-        actionBtn(D2D1::RectF(x + 49.0f * s, top + 10.0f * s, x + 105.0f * s, top + 34.0f * s), L"Crop", tools.selection.active, false, UiHitId::CtxBtn1,
+        smallChip(D2D1::RectF(x, top + 10.0f * s, x + 42.0f * s, top + 34.0f * s), L"Rect", !tools.freeformSelect, UiHitId::CtxToggle2, 0, L"Rectangle Selection");
+        smallChip(D2D1::RectF(x + 44.0f * s, top + 10.0f * s, x + 88.0f * s, top + 34.0f * s), L"Lasso", tools.freeformSelect, UiHitId::CtxToggle2, 1, L"Free-Form Lasso Selection");
+        actionBtn(D2D1::RectF(x + 93.0f * s, top + 10.0f * s, x + 127.0f * s, top + 34.0f * s), L"All", true, false, UiHitId::CtxSelectAll, L"Select All (Ctrl+A)");
+        actionBtn(D2D1::RectF(x + 130.0f * s, top + 10.0f * s, x + 172.0f * s, top + 34.0f * s), L"Crop", tools.selection.active, false, UiHitId::CtxBtn1,
                   tools.selection.active ? L"Crop to Selection" : L"Crop to Selection (select an area first)");
-        actionBtn(D2D1::RectF(x + 110.0f * s, top + 10.0f * s, x + 172.0f * s, top + 34.0f * s), L"Delete", tools.selection.active, true, UiHitId::CtxBtn2,
+        actionBtn(D2D1::RectF(x + 175.0f * s, top + 10.0f * s, x + 216.0f * s, top + 34.0f * s), L"Del", tools.selection.active, true, UiHitId::CtxBtn2,
                   tools.selection.active ? L"Delete Selection (Del)" : L"Delete Selection (select an area first)");
         smallChip(D2D1::RectF(x, top + 40.0f * s, x + 82.0f * s, top + 64.0f * s), L"Transp. BG", tools.transparentSelection, UiHitId::CtxToggle1, -1, L"Treat Color 2 as Transparent");
-        labelVal(x + 90.0f * s, top + 43.0f * s, L"Arrows nudge");
+        labelVal(x + 88.0f * s, top + 43.0f * s, L"Ctrl+Drag clones");
     } else if (at == ToolType::Text) {
         std::wstring fontLbl = tools.textEditor.fontFamily + L" ▾";
         smallChip(D2D1::RectF(x, top + 10.0f * s, x + 116.0f * s, top + 34.0f * s), fontLbl.c_str(), false, UiHitId::CtxFontCycle, -1, L"Choose Font Family");
@@ -1204,11 +1331,11 @@ void D2DRenderer::RenderRibbon(const Canvas& canvas, const ToolState& tools, con
     AddHit(UiHitId::ColorSwap, swapRc);
     if (swapHov) { m_hoveredTooltip = L"Swap Color 1 & 2 (X)"; m_hoveredTooltipAnchor = swapRc; }
 
-    // 20-color palette (2 rows x 10 cols), dynamically sized to avoid clipping on narrow windows
-    x = swapX + (compact ? 28.0f : 34.0f) * s;
+    // 20-color palette (2 rows x 10 cols), dynamically sized to fit all ribbon groups cleanly at 1280px
+    x = swapX + (compact ? 26.0f : 30.0f) * s;
     const auto& pal = ToolState::GetDefaultPalette();
-    float pSz = (compact ? 20.0f : 24.0f) * s;
-    float pGap = (compact ? 3.0f : 4.0f) * s;
+    float pSz = (compact ? 19.0f : 22.0f) * s;
+    float pGap = 3.0f * s;
     float palTop = top + (h - (2.0f * pSz + pGap)) * 0.5f;
     for (int i = 0; i < 20; ++i) {
         int col = i % 10;
@@ -1403,6 +1530,69 @@ void D2DRenderer::RenderRibbon(const Canvas& canvas, const ToolState& tools, con
     }
 }
 
+void D2DRenderer::RenderFontDropdown(const ToolState& tools, const RenderState& state, const ThemeColors& th) {
+    if (!m_dwriteFactory) return;
+    float s = m_dpiScale;
+    D2D1_RECT_F anchor = GetHitRect(UiHitId::CtxFontCycle);
+    if (anchor.right <= anchor.left) return;
+
+    const auto& fams = ToolState::GetSystemFontFamilies(m_dwriteFactory.Get());
+    if (fams.empty()) return;
+
+    constexpr int kVisRows = 10;
+    int total = static_cast<int>(fams.size());
+    int vis = std::min(total, kVisRows);
+    int scroll = std::clamp(state.fontDropdownScroll, 0, std::max(0, total - vis));
+
+    float rowH = 26.0f * s;
+    float popW = 228.0f * s;
+    float popH = vis * rowH + 6.0f * s;
+    float px = std::clamp(anchor.left, 6.0f * s, std::max(6.0f * s, static_cast<float>(m_width) - popW - 6.0f * s));
+    float py = anchor.bottom + 4.0f * s;
+
+    D2D1_RECT_F sh = D2D1::RectF(px + 2 * s, py + 3 * s, px + popW + 2 * s, py + popH + 3 * s);
+    DrawRoundRect(sh, 6 * s, D2D1::ColorF(0, 0, 0, th.isDark ? 0.45f : 0.2f), D2D1::ColorF(0, 0, 0, 0), 0);
+
+    D2D1_RECT_F card = D2D1::RectF(px, py, px + popW, py + popH);
+    DrawRoundRect(card, 6 * s, th.cardBg, th.accent, 1.2f);
+    AddHit(UiHitId::FontDropList, card);
+
+    float sbW = (total > vis) ? 8.0f * s : 0.0f;
+    m_d2dContext->PushAxisAlignedClip(D2D1::RectF(card.left + 2, card.top + 2, card.right - 2, card.bottom - 2), D2D1_ANTIALIAS_MODE_ALIASED);
+    for (int i = 0; i < vis; ++i) {
+        int idx = scroll + i;
+        D2D1_RECT_F ir = D2D1::RectF(card.left + 3 * s, card.top + 3 * s + i * rowH, card.right - 3 * s - sbW, card.top + 3 * s + (i + 1) * rowH);
+        bool isCur = (_wcsicmp(fams[idx].c_str(), tools.textEditor.fontFamily.c_str()) == 0);
+        bool hov = PtInR(state.mousePt, ir);
+        if (isCur || hov) {
+            DrawRoundRect(ir, 4 * s, isCur ? th.controlActive : th.controlHover, D2D1::ColorF(0, 0, 0, 0), 0);
+        }
+        if (isCur) {
+            DrawTextStr(L"✓", D2D1::RectF(ir.left + 6 * s, ir.top, ir.left + 22 * s, ir.bottom), m_fmtSmall.Get(), th.isDark ? th.accentHover : th.accent);
+        }
+        ComPtr<IDWriteTextFormat> ff;
+        if (SUCCEEDED(m_dwriteFactory->CreateTextFormat(fams[idx].c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                                        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.5f * s, L"", &ff))) {
+            ff->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            ff->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+        DrawTextStr(fams[idx], D2D1::RectF(ir.left + 22 * s, ir.top, ir.right - 4 * s, ir.bottom),
+                    ff ? ff.Get() : m_fmtUi.Get(), isCur ? (th.isDark ? th.accentHover : th.accent) : th.text);
+        AddHit(UiHitId::FontDropItem, ir, idx);
+    }
+    m_d2dContext->PopAxisAlignedClip();
+
+    if (total > vis) {
+        D2D1_RECT_F tr = D2D1::RectF(card.right - sbW - 2 * s, card.top + 4 * s, card.right - 3 * s, card.bottom - 4 * s);
+        float thRatio = std::clamp(static_cast<float>(vis) / static_cast<float>(total), 0.1f, 0.9f);
+        float trackH = tr.bottom - tr.top;
+        float thumbH = std::max(18.0f * s, trackH * thRatio);
+        float t = static_cast<float>(scroll) / static_cast<float>(std::max(1, total - vis));
+        float ty = tr.top + t * (trackH - thumbH);
+        DrawRoundRect(D2D1::RectF(tr.left, ty, tr.right, ty + thumbH), 3 * s, th.textMuted, D2D1::ColorF(0, 0, 0, 0), 0);
+    }
+}
+
 void D2DRenderer::RenderViewport(Canvas& canvas, const ToolState& tools, const RenderState& state, const ThemeColors& th) {
     float s = m_dpiScale;
     D2D1_RECT_F vp = GetViewportRect();
@@ -1425,9 +1615,89 @@ void D2DRenderer::RenderViewport(Canvas& canvas, const ToolState& tools, const R
         m_d2dContext->DrawBitmap(m_canvasBitmap.Get(), cr, 1.0f, interp);
     }
 
-    // Live shape preview
+    // Live shape preview (+ post-draw interactive bounding box & handles)
     if (tools.shapePreview.active) {
-        DrawShapeGeometry(tools.shapePreview, cr.left, cr.top, state.zoom);
+        const auto& sp = tools.shapePreview;
+        DrawShapeGeometry(sp, cr.left, cr.top, state.zoom);
+
+        if (sp.interactive && state.activeModal == ActiveModal::None) {
+            D2D1_RECT_F bnd = sp.GetBounds();
+            D2D1_RECT_F sbr = D2D1::RectF(cr.left + bnd.left * state.zoom, cr.top + bnd.top * state.zoom,
+                                          cr.left + bnd.right * state.zoom, cr.top + bnd.bottom * state.zoom);
+            D2D1_RECT_F padBox = D2D1::RectF(sbr.left - 6.0f * s, sbr.top - 6.0f * s,
+                                             sbr.right + 6.0f * s, sbr.bottom + 6.0f * s);
+            AddHit(UiHitId::ShapeHandle, padBox, 8); // 8 = drag interior to move shape
+
+            float hs = 5.0f * s;
+            auto drawH = [&](D2D1_POINT_2F pt, int idx, bool roundKnob = false) {
+                D2D1_RECT_F hr = D2D1::RectF(pt.x - hs, pt.y - hs, pt.x + hs, pt.y + hs);
+                if (roundKnob) {
+                    SetColor(D2D1::ColorF(1, 1, 1, 1));
+                    m_d2dContext->FillEllipse(D2D1::Ellipse(pt, hs, hs), m_brush.Get());
+                    SetColor(th.accent);
+                    m_d2dContext->DrawEllipse(D2D1::Ellipse(pt, hs, hs), m_brush.Get(), 1.4f);
+                } else {
+                    SetColor(D2D1::ColorF(1, 1, 1, 1));
+                    m_d2dContext->FillRectangle(hr, m_brush.Get());
+                    SetColor(th.accent);
+                    m_d2dContext->DrawRectangle(hr, m_brush.Get(), 1.3f);
+                }
+                AddHit(UiHitId::ShapeHandle, hr, idx);
+            };
+
+            if (sp.tool == ToolType::Line || sp.tool == ToolType::Arrow) {
+                drawH(D2D1::Point2F(cr.left + sp.x0 * state.zoom, cr.top + sp.y0 * state.zoom), 10, true);
+                drawH(D2D1::Point2F(cr.left + sp.x1 * state.zoom, cr.top + sp.y1 * state.zoom), 11, true);
+            } else if (sp.tool == ToolType::Curve) {
+                D2D1_POINT_2F p0 = D2D1::Point2F(cr.left + sp.x0 * state.zoom,  cr.top + sp.y0 * state.zoom);
+                D2D1_POINT_2F p1 = D2D1::Point2F(cr.left + sp.x1 * state.zoom,  cr.top + sp.y1 * state.zoom);
+                D2D1_POINT_2F c1 = D2D1::Point2F(cr.left + sp.cx1 * state.zoom, cr.top + sp.cy1 * state.zoom);
+                D2D1_POINT_2F c2 = D2D1::Point2F(cr.left + sp.cx2 * state.zoom, cr.top + sp.cy2 * state.zoom);
+                SetColor(th.accent);
+                m_d2dContext->DrawLine(p0, c1, m_brush.Get(), 1.1f, m_dashedStyle.Get());
+                m_d2dContext->DrawLine(p1, c2, m_brush.Get(), 1.1f, m_dashedStyle.Get());
+                drawH(p0, 10, false);
+                drawH(p1, 11, false);
+                drawH(c1, 12, true);
+                drawH(c2, 13, true);
+            } else {
+                SetColor(D2D1::ColorF(1, 1, 1, 0.9f));
+                m_d2dContext->DrawRectangle(sbr, m_brush.Get(), 1.2f);
+                SetColor(th.accent);
+                m_d2dContext->DrawRectangle(sbr, m_brush.Get(), 1.3f, m_dashedStyle.Get());
+                float mx = (sbr.left + sbr.right) * 0.5f;
+                float my = (sbr.top + sbr.bottom) * 0.5f;
+                D2D1_POINT_2F pts[8] = {
+                    { sbr.left, sbr.top }, { mx, sbr.top }, { sbr.right, sbr.top },
+                    { sbr.right, my }, { sbr.right, sbr.bottom }, { mx, sbr.bottom },
+                    { sbr.left, sbr.bottom }, { sbr.left, my }
+                };
+                for (int i = 0; i < 8; ++i) drawH(pts[i], i, false);
+            }
+        }
+    }
+
+    // Free-form Lasso live drag polyline preview
+    if (tools.activeTool == ToolType::Select && tools.lassoPath.size() >= 2) {
+        ComPtr<ID2D1PathGeometry> geo;
+        if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(&geo))) {
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(geo->Open(&sink))) {
+                sink->BeginFigure(D2D1::Point2F(cr.left + (tools.lassoPath[0].x + 0.5f) * state.zoom,
+                                                cr.top  + (tools.lassoPath[0].y + 0.5f) * state.zoom),
+                                  D2D1_FIGURE_BEGIN_HOLLOW);
+                for (size_t i = 1; i < tools.lassoPath.size(); ++i) {
+                    sink->AddLine(D2D1::Point2F(cr.left + (tools.lassoPath[i].x + 0.5f) * state.zoom,
+                                                cr.top  + (tools.lassoPath[i].y + 0.5f) * state.zoom));
+                }
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                SetColor(D2D1::ColorF(1, 1, 1, 0.92f));
+                m_d2dContext->DrawGeometry(geo.Get(), m_brush.Get(), 1.5f);
+                SetColor(th.accent);
+                m_d2dContext->DrawGeometry(geo.Get(), m_brush.Get(), 1.5f, m_dashedStyle.Get());
+            }
+        }
     }
 
     // Floating selection
@@ -1595,7 +1865,8 @@ void D2DRenderer::RenderViewport(Canvas& canvas, const ToolState& tools, const R
     // Canvas border + crisp 8 resize handles
     SetColor(th.border);
     m_d2dContext->DrawRectangle(cr, m_brush.Get(), 1.0f);
-    if (state.activeModal == ActiveModal::None && !tools.textEditor.active) {
+    if (state.activeModal == ActiveModal::None && !tools.textEditor.active &&
+        !(tools.shapePreview.active && (tools.shapePreview.interactive || tools.shapePreview.buildingPolygon))) {
         float hs = 4.5f * s;
         float mx = (cr.left + cr.right) * 0.5f;
         float my = (cr.top + cr.bottom) * 0.5f;
@@ -1647,14 +1918,86 @@ void D2DRenderer::RenderViewport(Canvas& canvas, const ToolState& tools, const R
         }
     }
 
+    // Eyedropper 9x9 Magnifier Loupe
+    if (tools.activeTool == ToolType::Eyedropper && state.mouseInViewport &&
+        state.activeModal == ActiveModal::None &&
+        state.cursorCanvasX >= 0 && state.cursorCanvasY >= 0 &&
+        state.cursorCanvasX < static_cast<int>(canvas.GetWidth()) &&
+        state.cursorCanvasY < static_cast<int>(canvas.GetHeight())) {
+        constexpr int kGrid = 9;
+        constexpr int kHalf = kGrid / 2;
+        float cell = 11.0f * s;
+        float gridSz = kGrid * cell;
+        float pad = 5.0f * s;
+        float footH = 20.0f * s;
+        float boxW = gridSz + pad * 2.0f;
+        float boxH = gridSz + pad * 2.0f + footH;
+
+        float lx = static_cast<float>(state.mousePt.x) + 18.0f * s;
+        float ly = static_cast<float>(state.mousePt.y) + 18.0f * s;
+        if (lx + boxW > vp.right - 8.0f * s) lx = static_cast<float>(state.mousePt.x) - boxW - 16.0f * s;
+        if (ly + boxH > vp.bottom - 8.0f * s) ly = static_cast<float>(state.mousePt.y) - boxH - 16.0f * s;
+        lx = std::max(vp.left + 4.0f * s, lx);
+        ly = std::max(vp.top + 4.0f * s, ly);
+
+        D2D1_RECT_F shRc = D2D1::RectF(lx + 2 * s, ly + 3 * s, lx + boxW + 2 * s, ly + boxH + 3 * s);
+        DrawRoundRect(shRc, 7 * s, D2D1::ColorF(0, 0, 0, th.isDark ? 0.5f : 0.22f), D2D1::ColorF(0, 0, 0, 0), 0);
+
+        D2D1_RECT_F cardRc = D2D1::RectF(lx, ly, lx + boxW, ly + boxH);
+        DrawRoundRect(cardRc, 7 * s, th.cardBg, th.border, 1.2f);
+
+        float gx0 = lx + pad;
+        float gy0 = ly + pad;
+        DrawCheckerRect(D2D1::RectF(gx0, gy0, gx0 + gridSz, gy0 + gridSz), th.isDark, 5.5f * s);
+
+        int cw = static_cast<int>(canvas.GetWidth());
+        int ch = static_cast<int>(canvas.GetHeight());
+        for (int dy = -kHalf; dy <= kHalf; ++dy) {
+            for (int dx = -kHalf; dx <= kHalf; ++dx) {
+                int px = state.cursorCanvasX + dx;
+                int py = state.cursorCanvasY + dy;
+                D2D1_RECT_F prc = D2D1::RectF(gx0 + (dx + kHalf) * cell, gy0 + (dy + kHalf) * cell,
+                                              gx0 + (dx + kHalf + 1) * cell, gy0 + (dy + kHalf + 1) * cell);
+                if (px >= 0 && py >= 0 && px < cw && py < ch) {
+                    uint32_t col = canvas.GetPixel(px, py);
+                    if (Pixel::A(col) > 0) {
+                        SetColor(BgraToD2D(col));
+                        m_d2dContext->FillRectangle(prc, m_brush.Get());
+                    }
+                } else {
+                    SetColor(D2D1::ColorF(th.workspaceBg.r, th.workspaceBg.g, th.workspaceBg.b, 0.85f));
+                    m_d2dContext->FillRectangle(prc, m_brush.Get());
+                }
+                SetColor(D2D1::ColorF(0.5f, 0.5f, 0.55f, 0.22f));
+                m_d2dContext->DrawRectangle(prc, m_brush.Get(), 0.8f);
+            }
+        }
+
+        // Center target pixel double-contrast highlight
+        D2D1_RECT_F centerRc = D2D1::RectF(gx0 + kHalf * cell, gy0 + kHalf * cell,
+                                           gx0 + (kHalf + 1) * cell, gy0 + (kHalf + 1) * cell);
+        SetColor(D2D1::ColorF(0, 0, 0, 0.9f));
+        m_d2dContext->DrawRectangle(D2D1::RectF(centerRc.left - 1, centerRc.top - 1, centerRc.right + 1, centerRc.bottom + 1), m_brush.Get(), 1.2f);
+        SetColor(D2D1::ColorF(1, 1, 1, 1.0f));
+        m_d2dContext->DrawRectangle(centerRc, m_brush.Get(), 1.4f);
+
+        SetColor(th.border);
+        m_d2dContext->DrawRectangle(D2D1::RectF(gx0, gy0, gx0 + gridSz, gy0 + gridSz), m_brush.Get(), 1.0f);
+
+        uint32_t centerCol = canvas.GetPixel(state.cursorCanvasX, state.cursorCanvasY);
+        DrawTextStr(ColorConv::BgraToHex(centerCol, true),
+                    D2D1::RectF(lx + 4 * s, gy0 + gridSz + 2 * s, lx + boxW - 4 * s, ly + boxH - 2 * s),
+                    m_fmtMono.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
     m_d2dContext->PopAxisAlignedClip();
 }
 
 void D2DRenderer::RenderRulers(const Canvas& canvas, const RenderState& state, const ThemeColors& th) {
     float s = m_dpiScale;
     float rSz = GetRulerSize();
-    float barTop = GetMenuBarHeight() + GetRibbonHeight();
-    float statusTop = static_cast<float>(m_height) - GetStatusBarHeight();
+    float barTop = m_fullScreen ? 0.0f : (GetMenuBarHeight() + GetRibbonHeight());
+    float statusTop = static_cast<float>(m_height) - (m_fullScreen ? 0.0f : GetStatusBarHeight());
     D2D1_RECT_F cr = GetCanvasScreenRect(canvas, state.zoom, state.panX, state.panY);
 
     // Choose adaptive major tick step in canvas pixels (>= 54 screen px apart)
@@ -1816,6 +2159,27 @@ void D2DRenderer::RenderStatusBar(const Canvas& canvas, const ToolState& tools, 
         wsprintfW(buf, L"  |  Sel: %d x %d", tools.selection.w, tools.selection.h);
         info += buf;
     }
+    if (tools.shapePreview.active) {
+        const auto& sp = tools.shapePreview;
+        if (sp.tool == ToolType::Line || sp.tool == ToolType::Arrow) {
+            float dx = sp.x1 - sp.x0, dy = sp.y1 - sp.y0;
+            int len = static_cast<int>(std::hypot(dx, dy) + 0.5f);
+            int deg = static_cast<int>(std::lround(std::atan2(dy, dx) * (180.0f / 3.14159265f)));
+            wsprintfW(buf, L"  |  Line: %d px, %d°", len, deg);
+        } else {
+            D2D1_RECT_F bnd = sp.GetBounds();
+            int sw = std::max(1, static_cast<int>(std::lround(bnd.right - bnd.left)));
+            int sh = std::max(1, static_cast<int>(std::lround(bnd.bottom - bnd.top)));
+            wsprintfW(buf, L"  |  Shape: %d x %d px", sw, sh);
+        }
+        info += buf;
+    }
+    if (state.resizingCanvas) {
+        int rw = std::max(1L, state.resizePreviewRect.right - state.resizePreviewRect.left);
+        int rh = std::max(1L, state.resizePreviewRect.bottom - state.resizePreviewRect.top);
+        wsprintfW(buf, L"  |  Canvas → %d x %d px", rw, rh);
+        info += buf;
+    }
     wsprintfW(buf, L"  |  Canvas: %u x %u px", canvas.GetWidth(), canvas.GetHeight());
     info += buf;
 
@@ -1913,16 +2277,17 @@ void D2DRenderer::RenderColorPickerModal(const ToolState& /*tools*/, const Rende
     float s = m_dpiScale;
     DrawModalBackdrop(m_d2dContext.Get(), m_brush.Get(), m_width, m_height);
 
-    float cw = 360.0f * s, ch = 350.0f * s;
+    float cw = 376.0f * s, ch = 392.0f * s;
     float cx = (m_width - cw) * 0.5f, cy = (m_height - ch) * 0.5f;
     D2D1_RECT_F card = D2D1::RectF(cx, cy, cx + cw, cy + ch);
     DrawRoundRect(card, 10.0f * s, th.cardBg, th.border, 1.0f);
     AddHit(UiHitId::PickerCard, card);
 
-    DrawTextStr(L"RGBA Color Picker", D2D1::RectF(cx + 18 * s, cy + 12 * s, cx + cw - 48 * s, cy + 40 * s), m_fmtTitle.Get(), th.text);
-    D2D1_RECT_F cl = D2D1::RectF(cx + cw - 38 * s, cy + 12 * s, cx + cw - 12 * s, cy + 36 * s);
-    DrawRoundRect(cl, 4 * s, PtInR(state.mousePt, cl) ? th.controlHover : D2D1::ColorF(0, 0, 0, 0), D2D1::ColorF(0, 0, 0, 0), 0);
-    DrawTextStr(L"X", cl, m_fmtCenter.Get(), th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    DrawTextStr(L"RGBA Color Picker", D2D1::RectF(cx + 18 * s, cy + 12 * s, cx + cw - 48 * s, cy + 38 * s), m_fmtTitle.Get(), th.text);
+    D2D1_RECT_F cl = D2D1::RectF(cx + cw - 40 * s, cy + 12 * s, cx + cw - 14 * s, cy + 38 * s);
+    bool clHov = PtInR(state.mousePt, cl);
+    DrawRoundRect(cl, 5 * s, clHov ? th.controlHover : D2D1::ColorF(0, 0, 0, 0), D2D1::ColorF(0, 0, 0, 0), 0);
+    DrawTextStr(L"✕", cl, m_fmtCenter.Get(), clHov ? th.text : th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     AddHit(UiHitId::PickerClose, cl);
 
     const auto& cp = state.colorPicker;
@@ -1960,7 +2325,7 @@ void D2DRenderer::RenderColorPickerModal(const ToolState& /*tools*/, const Rende
     AddHit(UiHitId::PickerSv, svRc);
 
     // Hue bar
-    D2D1_RECT_F hueRc = D2D1::RectF(svRc.right + 14 * s, svY, svRc.right + 36 * s, svY + svS);
+    D2D1_RECT_F hueRc = D2D1::RectF(svRc.right + 16 * s, svY, svRc.right + 40 * s, svY + svS);
     D2D1_GRADIENT_STOP hStops[7] = {
         { 0.00f, D2D1::ColorF(1,0,0,1) }, { 0.17f, D2D1::ColorF(1,1,0,1) },
         { 0.33f, D2D1::ColorF(0,1,0,1) }, { 0.50f, D2D1::ColorF(0,1,1,1) },
@@ -1982,7 +2347,7 @@ void D2DRenderer::RenderColorPickerModal(const ToolState& /*tools*/, const Rende
     AddHit(UiHitId::PickerHue, hueRc);
 
     // Alpha bar
-    D2D1_RECT_F aRc = D2D1::RectF(hueRc.right + 14 * s, svY, hueRc.right + 36 * s, svY + svS);
+    D2D1_RECT_F aRc = D2D1::RectF(hueRc.right + 16 * s, svY, hueRc.right + 40 * s, svY + svS);
     DrawCheckerRect(aRc, th.isDark, 6 * s);
     uint32_t opaqueCol = Pixel::WithAlpha(ColorConv::HsvaToBgra(cp.hsva), 255);
     D2D1_GRADIENT_STOP aStops[2] = { { 0.0f, BgraToD2D(opaqueCol) }, { 1.0f, D2D1::ColorF(0, 0, 0, 0) } };
@@ -2000,24 +2365,61 @@ void D2DRenderer::RenderColorPickerModal(const ToolState& /*tools*/, const Rende
     m_d2dContext->DrawRectangle(D2D1::RectF(aRc.left - 2, ay - 2 * s, aRc.right + 2, ay + 2 * s), m_brush.Get(), 2.0f);
     AddHit(UiHitId::PickerAlpha, aRc);
 
-    // Preview swatch + hex + Apply
+    // Preview swatch + Hex box
     uint32_t cur = ColorConv::HsvaToBgra(cp.hsva);
-    D2D1_RECT_F prevRc = D2D1::RectF(svX, svRc.bottom + 14 * s, svX + 54 * s, svRc.bottom + 54 * s);
+    D2D1_RECT_F prevRc = D2D1::RectF(svX, svRc.bottom + 12 * s, svX + 52 * s, svRc.bottom + 46 * s);
     DrawCheckerRect(prevRc, th.isDark, 6 * s);
     SetColor(BgraToD2D(cur));
     m_d2dContext->FillRectangle(prevRc, m_brush.Get());
     SetColor(th.border);
     m_d2dContext->DrawRectangle(prevRc, m_brush.Get(), 1.0f);
 
-    D2D1_RECT_F hexRc = D2D1::RectF(prevRc.right + 12 * s, prevRc.top + 4 * s, cx + cw - 18 * s, prevRc.bottom - 4 * s);
+    D2D1_RECT_F hexRc = D2D1::RectF(prevRc.right + 10 * s, prevRc.top + 2 * s, cx + cw - 18 * s, prevRc.bottom - 2 * s);
     DrawRoundRect(hexRc, 5 * s, th.controlBg, cp.editingHex ? th.accent : th.border, cp.editingHex ? 2.0f : 1.0f);
-    std::wstring hexStr = cp.editingHex ? (cp.hexBuffer + (state.caretVisible ? L"|" : L"")) : ColorConv::BgraToHex(cur, true);
+    std::wstring hexStr = cp.editingHex
+        ? (cp.selectAll ? cp.hexBuffer : (cp.hexBuffer + (state.caretVisible ? L"|" : L"")))
+        : ColorConv::BgraToHex(cur, true);
+    if (cp.editingHex && cp.selectAll && !cp.hexBuffer.empty()) {
+        float hw = std::min((hexRc.right - hexRc.left) - 16 * s, static_cast<float>(cp.hexBuffer.size()) * 8.2f * s + 10 * s);
+        float hcx = (hexRc.left + hexRc.right) * 0.5f, hcy = (hexRc.top + hexRc.bottom) * 0.5f;
+        DrawRoundRect(D2D1::RectF(hcx - hw * 0.5f, hcy - 9 * s, hcx + hw * 0.5f, hcy + 9 * s), 3 * s,
+                      D2D1::ColorF(th.accent.r, th.accent.g, th.accent.b, 0.28f), D2D1::ColorF(0, 0, 0, 0), 0);
+    }
     DrawTextStr(hexStr, hexRc, m_fmtMono.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
     AddHit(UiHitId::PickerHexBox, hexRc);
 
-    wchar_t rgbaBuf[64];
-    wsprintfW(rgbaBuf, L"R:%u  G:%u  B:%u  A:%u", Pixel::R(cur), Pixel::G(cur), Pixel::B(cur), Pixel::A(cur));
-    DrawTextStr(rgbaBuf, D2D1::RectF(svX, prevRc.bottom + 6 * s, cx + cw - 18 * s, prevRc.bottom + 26 * s), m_fmtSmall.Get(), th.textMuted);
+    // 4 Editable R / G / B / A numeric boxes (click, type, Tab, Up/Down, or Mouse Wheel)
+    static const wchar_t* const kChNames[4] = { L"R", L"G", L"B", L"A" };
+    const uint8_t chVals[4] = { Pixel::R(cur), Pixel::G(cur), Pixel::B(cur), Pixel::A(cur) };
+    const UiHitId chIds[4] = { UiHitId::PickerRBox, UiHitId::PickerGBox, UiHitId::PickerBBox, UiHitId::PickerABox };
+    float boxGap = 8.0f * s;
+    float boxW = ((cx + cw - 18 * s - svX) - boxGap * 3.0f) / 4.0f;
+    float rowY = prevRc.bottom + 10 * s;
+    for (int i = 0; i < 4; ++i) {
+        float bx = svX + i * (boxW + boxGap);
+        D2D1_RECT_F brc = D2D1::RectF(bx, rowY, bx + boxW, rowY + 28 * s);
+        bool foc = (cp.activeRgbaField == i + 1);
+        DrawRoundRect(brc, 5 * s, th.controlBg, foc ? th.accent : th.border, foc ? 2.0f : 1.0f);
+        DrawTextStr(kChNames[i], D2D1::RectF(brc.left + 7 * s, brc.top, brc.left + 20 * s, brc.bottom), m_fmtSmall.Get(), th.textMuted);
+        D2D1_RECT_F vrc = D2D1::RectF(brc.left + 18 * s, brc.top, brc.right - 4 * s, brc.bottom);
+        std::wstring vStr = foc
+            ? (cp.selectAll ? cp.rgbaBuffer : (cp.rgbaBuffer + (state.caretVisible ? L"|" : L"")))
+            : std::to_wstring(chVals[i]);
+        if (foc && cp.selectAll && !cp.rgbaBuffer.empty()) {
+            DrawRoundRect(D2D1::RectF(vrc.left + 4 * s, vrc.top + 5 * s, vrc.right - 4 * s, vrc.bottom - 5 * s),
+                          3 * s, D2D1::ColorF(th.accent.r, th.accent.g, th.accent.b, 0.28f), D2D1::ColorF(0, 0, 0, 0), 0);
+        }
+        DrawTextStr(vStr, vrc, m_fmtMono.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        AddHit(chIds[i], brc);
+    }
+
+    // Footer: Ctrl+C/V hint + Cancel + Apply
+    DrawTextStr(L"Ctrl+C / V Hex", D2D1::RectF(svX, cy + ch - 44 * s, svX + 130 * s, cy + ch - 14 * s), m_fmtSmall.Get(), th.textMuted);
+    D2D1_RECT_F canRc = D2D1::RectF(cx + cw - 196 * s, cy + ch - 46 * s, cx + cw - 116 * s, cy + ch - 14 * s);
+    bool canHov = PtInR(state.mousePt, canRc);
+    DrawRoundRect(canRc, 6 * s, canHov ? th.controlHover : th.controlBg, canHov ? th.textMuted : th.border, 1.0f);
+    DrawTextStr(L"Cancel", canRc, m_fmtSmall.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    AddHit(UiHitId::PickerClose, canRc);
 
     D2D1_RECT_F okRc = D2D1::RectF(cx + cw - 108 * s, cy + ch - 46 * s, cx + cw - 18 * s, cy + ch - 14 * s);
     DrawRoundRect(okRc, 6 * s, PtInR(state.mousePt, okRc) ? th.accentHover : th.accent, D2D1::ColorF(0, 0, 0, 0), 0);
@@ -2029,51 +2431,106 @@ void D2DRenderer::RenderNewCanvasModal(const RenderState& state, const ThemeColo
     float s = m_dpiScale;
     DrawModalBackdrop(m_d2dContext.Get(), m_brush.Get(), m_width, m_height);
 
-    float cw = 360 * s, ch = 260 * s;
+    float cw = 384 * s, ch = 268 * s;
     float cx = (m_width - cw) * 0.5f, cy = (m_height - ch) * 0.5f;
     D2D1_RECT_F card = D2D1::RectF(cx, cy, cx + cw, cy + ch);
     DrawRoundRect(card, 10 * s, th.cardBg, th.border, 1.0f);
     AddHit(UiHitId::NewCard, card);
 
-    DrawTextStr(L"New Canvas", D2D1::RectF(cx + 18 * s, cy + 12 * s, cx + cw - 48 * s, cy + 40 * s), m_fmtTitle.Get(), th.text);
-    D2D1_RECT_F cl = D2D1::RectF(cx + cw - 38 * s, cy + 12 * s, cx + cw - 12 * s, cy + 36 * s);
-    DrawTextStr(L"X", cl, m_fmtCenter.Get(), th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    float leftX = cx + 18 * s, rightX = cx + cw - 18 * s;
+    float colGap = 10 * s;
+    float colW = (rightX - leftX - colGap) * 0.5f;
+    float col2X = leftX + colW + colGap;
+    D2D1_COLOR_F activeTxt = th.isDark ? th.accentHover : th.accent;
+
+    DrawTextStr(L"New Canvas", D2D1::RectF(leftX, cy + 12 * s, cx + cw - 48 * s, cy + 38 * s), m_fmtTitle.Get(), th.text);
+    D2D1_RECT_F cl = D2D1::RectF(cx + cw - 40 * s, cy + 12 * s, cx + cw - 14 * s, cy + 38 * s);
+    bool clHov = PtInR(state.mousePt, cl);
+    DrawRoundRect(cl, 5 * s, clHov ? th.controlHover : D2D1::ColorF(0, 0, 0, 0), D2D1::ColorF(0, 0, 0, 0), 0);
+    DrawTextStr(L"✕", cl, m_fmtCenter.Get(), clHov ? th.text : th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     AddHit(UiHitId::NewClose, cl);
 
     const auto& nm = state.newModal;
-    DrawTextStr(L"Width (px)", D2D1::RectF(cx + 18 * s, cy + 52 * s, cx + 120 * s, cy + 72 * s), m_fmtSmall.Get(), th.textMuted);
-    D2D1_RECT_F wRc = D2D1::RectF(cx + 18 * s, cy + 74 * s, cx + 168 * s, cy + 104 * s);
-    DrawRoundRect(wRc, 5 * s, th.controlBg, nm.activeField == 1 ? th.accent : th.border, nm.activeField == 1 ? 2.0f : 1.0f);
-    DrawTextStr(nm.activeField == 1 ? (nm.editBuffer + (state.caretVisible ? L"|" : L"")) : std::to_wstring(nm.width), wRc, m_fmtMono.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
-    AddHit(UiHitId::NewWBox, wRc);
+    auto drawSpin = [&](D2D1_RECT_F rc, int fieldId, uint32_t val, UiHitId boxId, UiHitId upId, UiHitId downId) {
+        bool focused = (nm.activeField == fieldId);
+        DrawRoundRect(rc, 5 * s, th.controlBg, focused ? th.accent : th.border, focused ? 2.0f : 1.0f);
+        float spinW = 26.0f * s;
+        float midY = (rc.top + rc.bottom) * 0.5f;
+        D2D1_RECT_F textRc = D2D1::RectF(rc.left + 2, rc.top + 2, rc.right - spinW, rc.bottom - 2);
+        D2D1_RECT_F upRc   = D2D1::RectF(rc.right - spinW, rc.top + 1, rc.right - 1, midY);
+        D2D1_RECT_F downRc = D2D1::RectF(rc.right - spinW, midY, rc.right - 1, rc.bottom - 1);
+        bool upHov = PtInR(state.mousePt, upRc), dnHov = PtInR(state.mousePt, downRc);
+        if (upHov) { SetColor(th.controlHover); m_d2dContext->FillRectangle(upRc, m_brush.Get()); }
+        if (dnHov) { SetColor(th.controlHover); m_d2dContext->FillRectangle(downRc, m_brush.Get()); }
+        SetColor(th.border);
+        m_d2dContext->DrawLine(D2D1::Point2F(rc.right - spinW, rc.top + 1), D2D1::Point2F(rc.right - spinW, rc.bottom - 1), m_brush.Get(), 1.0f);
+        m_d2dContext->DrawLine(D2D1::Point2F(rc.right - spinW, midY), D2D1::Point2F(rc.right - 1, midY), m_brush.Get(), 1.0f);
+        ID2D1StrokeStyle* rs = m_roundStrokeStyle.Get();
+        float ucx = (upRc.left + upRc.right) * 0.5f, ucy = (upRc.top + upRc.bottom) * 0.5f;
+        SetColor(upHov ? th.text : th.textMuted);
+        m_d2dContext->DrawLine(D2D1::Point2F(ucx - 3.5f * s, ucy + 1.8f * s), D2D1::Point2F(ucx, ucy - 1.8f * s), m_brush.Get(), 1.6f * s, rs);
+        m_d2dContext->DrawLine(D2D1::Point2F(ucx, ucy - 1.8f * s), D2D1::Point2F(ucx + 3.5f * s, ucy + 1.8f * s), m_brush.Get(), 1.6f * s, rs);
+        float dcx = (downRc.left + downRc.right) * 0.5f, dcy = (downRc.top + downRc.bottom) * 0.5f;
+        SetColor(dnHov ? th.text : th.textMuted);
+        m_d2dContext->DrawLine(D2D1::Point2F(dcx - 3.5f * s, dcy - 1.8f * s), D2D1::Point2F(dcx, dcy + 1.8f * s), m_brush.Get(), 1.6f * s, rs);
+        m_d2dContext->DrawLine(D2D1::Point2F(dcx, dcy + 1.8f * s), D2D1::Point2F(dcx + 3.5f * s, dcy - 1.8f * s), m_brush.Get(), 1.6f * s, rs);
 
-    DrawTextStr(L"Height (px)", D2D1::RectF(cx + 190 * s, cy + 52 * s, cx + 300 * s, cy + 72 * s), m_fmtSmall.Get(), th.textMuted);
-    D2D1_RECT_F hRc = D2D1::RectF(cx + 190 * s, cy + 74 * s, cx + cw - 18 * s, cy + 104 * s);
-    DrawRoundRect(hRc, 5 * s, th.controlBg, nm.activeField == 2 ? th.accent : th.border, nm.activeField == 2 ? 2.0f : 1.0f);
-    DrawTextStr(nm.activeField == 2 ? (nm.editBuffer + (state.caretVisible ? L"|" : L"")) : std::to_wstring(nm.height), hRc, m_fmtMono.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
-    AddHit(UiHitId::NewHBox, hRc);
+        std::wstring display = focused
+            ? (nm.selectAll ? nm.editBuffer : (nm.editBuffer + (state.caretVisible ? L"|" : L"")))
+            : std::to_wstring(val);
+        if (focused && nm.selectAll && !nm.editBuffer.empty()) {
+            float approxW = std::clamp(static_cast<float>(nm.editBuffer.size()) * 8.2f * s + 10 * s, 22 * s, (textRc.right - textRc.left) - 10 * s);
+            float tcx = (textRc.left + textRc.right) * 0.5f, tcy = (textRc.top + textRc.bottom) * 0.5f;
+            DrawRoundRect(D2D1::RectF(tcx - approxW * 0.5f, tcy - 9 * s, tcx + approxW * 0.5f, tcy + 9 * s),
+                          3 * s, D2D1::ColorF(th.accent.r, th.accent.g, th.accent.b, 0.28f), D2D1::ColorF(0, 0, 0, 0), 0);
+        }
+        DrawTextStr(display, textRc, m_fmtMono.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        AddHit(boxId, textRc);
+        AddHit(upId, upRc);
+        AddHit(downId, downRc);
+    };
 
-    const wchar_t* presets[4] = { L"800x600", L"1280x720", L"1920x1080", L"512x512" };
-    float px = cx + 18 * s;
+    DrawTextStr(L"Width (px)", D2D1::RectF(leftX, cy + 50 * s, leftX + colW, cy + 70 * s), m_fmtSmall.Get(), th.textMuted);
+    drawSpin(D2D1::RectF(leftX, cy + 72 * s, leftX + colW, cy + 104 * s), 1, nm.width, UiHitId::NewWBox, UiHitId::NewWUp, UiHitId::NewWDown);
+
+    DrawTextStr(L"Height (px)", D2D1::RectF(col2X, cy + 50 * s, rightX, cy + 70 * s), m_fmtSmall.Get(), th.textMuted);
+    drawSpin(D2D1::RectF(col2X, cy + 72 * s, rightX, cy + 104 * s), 2, nm.height, UiHitId::NewHBox, UiHitId::NewHUp, UiHitId::NewHDown);
+
+    static const uint32_t kP[4][2] = { {800,600}, {1280,720}, {1920,1080}, {512,512} };
+    const wchar_t* presets[4] = { L"800×600", L"1280×720", L"1920×1080", L"512×512" };
+    float pGap = 6 * s;
+    float pW = ((rightX - leftX) - pGap * 3.0f) / 4.0f;
     for (int i = 0; i < 4; ++i) {
-        D2D1_RECT_F pr = D2D1::RectF(px, cy + 118 * s, px + 76 * s, cy + 144 * s);
-        DrawRoundRect(pr, 4 * s, PtInR(state.mousePt, pr) ? th.controlHover : th.controlBg, th.border, 1.0f);
-        DrawTextStr(presets[i], pr, m_fmtSmall.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        D2D1_RECT_F pr = D2D1::RectF(leftX + i * (pW + pGap), cy + 118 * s, leftX + i * (pW + pGap) + pW, cy + 144 * s);
+        bool act = (nm.width == kP[i][0] && nm.height == kP[i][1]);
+        bool hov = PtInR(state.mousePt, pr);
+        DrawRoundRect(pr, 5 * s, act ? th.controlActive : (hov ? th.controlHover : th.controlBg),
+                      act ? th.accent : (hov ? th.textMuted : th.border), 1.0f);
+        DrawTextStr(presets[i], pr, m_fmtSmall.Get(), act ? activeTxt : th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
         AddHit(UiHitId::NewPreset, pr, i);
-        px += 82 * s;
     }
 
-    D2D1_RECT_F bgW = D2D1::RectF(cx + 18 * s, cy + 160 * s, cx + 174 * s, cy + 190 * s);
-    DrawRoundRect(bgW, 5 * s, !nm.transparentBg ? th.controlActive : th.controlBg, !nm.transparentBg ? th.accent : th.border, 1.0f);
-    DrawTextStr(L"White Background", bgW, m_fmtSmall.Get(), !nm.transparentBg ? th.accent : th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    D2D1_RECT_F bgW = D2D1::RectF(leftX, cy + 160 * s, leftX + colW, cy + 190 * s);
+    bool bgWHov = PtInR(state.mousePt, bgW);
+    DrawRoundRect(bgW, 5 * s, !nm.transparentBg ? th.controlActive : (bgWHov ? th.controlHover : th.controlBg),
+                  !nm.transparentBg ? th.accent : (bgWHov ? th.textMuted : th.border), 1.0f);
+    DrawTextStr(L"White Background", bgW, m_fmtSmall.Get(), !nm.transparentBg ? activeTxt : th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
     AddHit(UiHitId::NewBgWhite, bgW);
 
-    D2D1_RECT_F bgT = D2D1::RectF(cx + 184 * s, cy + 160 * s, cx + cw - 18 * s, cy + 190 * s);
-    DrawRoundRect(bgT, 5 * s, nm.transparentBg ? th.controlActive : th.controlBg, nm.transparentBg ? th.accent : th.border, 1.0f);
-    DrawTextStr(L"Transparent", bgT, m_fmtSmall.Get(), nm.transparentBg ? th.accent : th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    D2D1_RECT_F bgT = D2D1::RectF(col2X, cy + 160 * s, rightX, cy + 190 * s);
+    bool bgTHov = PtInR(state.mousePt, bgT);
+    DrawRoundRect(bgT, 5 * s, nm.transparentBg ? th.controlActive : (bgTHov ? th.controlHover : th.controlBg),
+                  nm.transparentBg ? th.accent : (bgTHov ? th.textMuted : th.border), 1.0f);
+    DrawTextStr(L"Transparent", bgT, m_fmtSmall.Get(), nm.transparentBg ? activeTxt : th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
     AddHit(UiHitId::NewBgTrans, bgT);
 
-    D2D1_RECT_F ok = D2D1::RectF(cx + cw - 108 * s, cy + ch - 46 * s, cx + cw - 18 * s, cy + ch - 14 * s);
+    D2D1_RECT_F canRc = D2D1::RectF(rightX - 178 * s, cy + ch - 46 * s, rightX - 98 * s, cy + ch - 14 * s);
+    bool canHov = PtInR(state.mousePt, canRc);
+    DrawRoundRect(canRc, 6 * s, canHov ? th.controlHover : th.controlBg, canHov ? th.textMuted : th.border, 1.0f);
+    DrawTextStr(L"Cancel", canRc, m_fmtSmall.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    AddHit(UiHitId::NewClose, canRc);
+
+    D2D1_RECT_F ok = D2D1::RectF(rightX - 90 * s, cy + ch - 46 * s, rightX, cy + ch - 14 * s);
     DrawRoundRect(ok, 6 * s, PtInR(state.mousePt, ok) ? th.accentHover : th.accent, D2D1::ColorF(0, 0, 0, 0), 0);
     DrawTextStr(L"Create", ok, m_fmtBold.Get(), D2D1::ColorF(1, 1, 1, 1), DWRITE_TEXT_ALIGNMENT_CENTER);
     AddHit(UiHitId::NewCreate, ok);
@@ -2285,15 +2742,18 @@ void D2DRenderer::RenderExportModal(const Canvas& canvas, const RenderState& sta
     float s = m_dpiScale;
     DrawModalBackdrop(m_d2dContext.Get(), m_brush.Get(), m_width, m_height);
 
-    float cw = 400 * s, ch = 310 * s;
+    float cw = 404 * s, ch = (state.sourceFormatIsWebp ? 332 : 314) * s;
     float cx = (m_width - cw) * 0.5f, cy = (m_height - ch) * 0.5f;
     D2D1_RECT_F card = D2D1::RectF(cx, cy, cx + cw, cy + ch);
     DrawRoundRect(card, 10 * s, th.cardBg, th.border, 1.0f);
     AddHit(UiHitId::ExpCard, card);
+    D2D1_COLOR_F activeTxt = th.isDark ? th.accentHover : th.accent;
 
-    DrawTextStr(L"Save / Export Image", D2D1::RectF(cx + 18 * s, cy + 12 * s, cx + cw - 48 * s, cy + 40 * s), m_fmtTitle.Get(), th.text);
-    D2D1_RECT_F cl = D2D1::RectF(cx + cw - 38 * s, cy + 12 * s, cx + cw - 12 * s, cy + 36 * s);
-    DrawTextStr(L"X", cl, m_fmtCenter.Get(), th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    DrawTextStr(L"Save / Export Image", D2D1::RectF(cx + 18 * s, cy + 12 * s, cx + cw - 48 * s, cy + 38 * s), m_fmtTitle.Get(), th.text);
+    D2D1_RECT_F cl = D2D1::RectF(cx + cw - 40 * s, cy + 12 * s, cx + cw - 14 * s, cy + 38 * s);
+    bool clHov = PtInR(state.mousePt, cl);
+    DrawRoundRect(cl, 5 * s, clHov ? th.controlHover : D2D1::ColorF(0, 0, 0, 0), D2D1::ColorF(0, 0, 0, 0), 0);
+    DrawTextStr(L"✕", cl, m_fmtCenter.Get(), clHov ? th.text : th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     AddHit(UiHitId::ExpClose, cl);
 
     const auto& em = state.exportModal;
@@ -2302,7 +2762,8 @@ void D2DRenderer::RenderExportModal(const Canvas& canvas, const RenderState& sta
 
     DrawTextStr(L"Format", D2D1::RectF(cx + 18 * s, cy + 48 * s, cx + 100 * s, cy + 68 * s), m_fmtSmall.Get(), th.textMuted);
     D2D1_RECT_F dd = D2D1::RectF(cx + 18 * s, cy + 70 * s, cx + cw - 18 * s, cy + 100 * s);
-    DrawRoundRect(dd, 5 * s, th.controlBg, th.border, 1.0f);
+    bool ddHov = PtInR(state.mousePt, dd);
+    DrawRoundRect(dd, 5 * s, ddHov ? th.controlHover : th.controlBg, ddHov ? th.accent : th.border, 1.0f);
     DrawTextStr(std::wstring(curFmt.displayName) + L"   ▾", dd, m_fmtUi.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
     AddHit(UiHitId::ExpFmtDrop, dd);
 
@@ -2310,7 +2771,7 @@ void D2DRenderer::RenderExportModal(const Canvas& canvas, const RenderState& sta
         wchar_t qbuf[48]; wsprintfW(qbuf, L"Quality: %d%%", em.quality);
         DrawTextStr(qbuf, D2D1::RectF(cx + 18 * s, cy + 114 * s, cx + 200 * s, cy + 134 * s), m_fmtSmall.Get(), th.textMuted);
         D2D1_RECT_F qm = D2D1::RectF(cx + 18 * s, cy + 136 * s, cx + 44 * s, cy + 160 * s);
-        DrawRoundRect(qm, 4 * s, th.controlBg, th.border, 1.0f);
+        DrawRoundRect(qm, 4 * s, PtInR(state.mousePt, qm) ? th.controlHover : th.controlBg, th.border, 1.0f);
         DrawTextStr(L"-", qm, m_fmtCenter.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
         AddHit(UiHitId::ExpQualMinus, qm);
 
@@ -2319,26 +2780,39 @@ void D2DRenderer::RenderExportModal(const Canvas& canvas, const RenderState& sta
         AddHit(UiHitId::ExpQualSlider, tr);
 
         D2D1_RECT_F qp = D2D1::RectF(cx + cw - 44 * s, cy + 136 * s, cx + cw - 18 * s, cy + 160 * s);
-        DrawRoundRect(qp, 4 * s, th.controlBg, th.border, 1.0f);
+        DrawRoundRect(qp, 4 * s, PtInR(state.mousePt, qp) ? th.controlHover : th.controlBg, th.border, 1.0f);
         DrawTextStr(L"+", qp, m_fmtCenter.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
         AddHit(UiHitId::ExpQualPlus, qp);
     }
 
     DrawTextStr(L"Transparency / Matte", D2D1::RectF(cx + 18 * s, cy + 174 * s, cx + 240 * s, cy + 194 * s), m_fmtSmall.Get(), th.textMuted);
     auto mbtn = [&](D2D1_RECT_F rc, const wchar_t* lbl, bool active, bool enabled, UiHitId id) {
-        DrawRoundRect(rc, 5 * s, active ? th.controlActive : th.controlBg, active ? th.accent : th.border, 1.0f);
-        DrawTextStr(lbl, rc, m_fmtSmall.Get(), !enabled ? th.textMuted : (active ? th.accent : th.text), DWRITE_TEXT_ALIGNMENT_CENTER);
+        bool hov = enabled && PtInR(state.mousePt, rc);
+        DrawRoundRect(rc, 5 * s, active ? th.controlActive : (hov ? th.controlHover : th.controlBg),
+                      active ? th.accent : (hov ? th.textMuted : th.border), 1.0f);
+        DrawTextStr(lbl, rc, m_fmtSmall.Get(), !enabled ? th.textMuted : (active ? activeTxt : th.text), DWRITE_TEXT_ALIGNMENT_CENTER);
         if (enabled) AddHit(id, rc);
     };
     mbtn(D2D1::RectF(cx + 18 * s, cy + 196 * s, cx + 136 * s, cy + 224 * s), L"Keep Alpha", em.matte == ExportMatte::KeepAlpha && curFmt.supportsAlpha, curFmt.supportsAlpha, UiHitId::ExpMatteKeep);
-    mbtn(D2D1::RectF(cx + 142 * s, cy + 196 * s, cx + 260 * s, cy + 224 * s), L"White Matte", em.matte == ExportMatte::White || !curFmt.supportsAlpha && em.matte == ExportMatte::KeepAlpha, true, UiHitId::ExpMatteWhite);
+    mbtn(D2D1::RectF(cx + 142 * s, cy + 196 * s, cx + 260 * s, cy + 224 * s), L"White Matte", em.matte == ExportMatte::White || (!curFmt.supportsAlpha && em.matte == ExportMatte::KeepAlpha), true, UiHitId::ExpMatteWhite);
     mbtn(D2D1::RectF(cx + 266 * s, cy + 196 * s, cx + cw - 18 * s, cy + 224 * s), L"Black Matte", em.matte == ExportMatte::Black, true, UiHitId::ExpMatteBlack);
 
     wchar_t dimBuf[128];
     wsprintfW(dimBuf, L"%u x %u px   |   Est. Size: ", canvas.GetWidth(), canvas.GetHeight());
     std::wstring est = dimBuf;
     est += em.encodeValid ? FormatBytes(em.encodedBytes.size()) : L"...";
-    DrawTextStr(est, D2D1::RectF(cx + 18 * s, cy + 236 * s, cx + cw - 18 * s, cy + 256 * s), m_fmtMono.Get(), th.textMuted);
+    DrawTextStr(est, D2D1::RectF(cx + 18 * s, cy + 234 * s, cx + cw - 18 * s, cy + 254 * s), m_fmtMono.Get(), th.textMuted);
+
+    if (state.sourceFormatIsWebp) {
+        DrawTextStr(L"Note: WebP is open-only — exporting in the selected format above.",
+                    D2D1::RectF(cx + 18 * s, cy + 254 * s, cx + cw - 18 * s, cy + 272 * s), m_fmtSmall.Get(), activeTxt);
+    }
+
+    D2D1_RECT_F canRc = D2D1::RectF(cx + cw - 216 * s, cy + ch - 46 * s, cx + cw - 136 * s, cy + ch - 14 * s);
+    bool canHov = PtInR(state.mousePt, canRc);
+    DrawRoundRect(canRc, 6 * s, canHov ? th.controlHover : th.controlBg, canHov ? th.textMuted : th.border, 1.0f);
+    DrawTextStr(L"Cancel", canRc, m_fmtSmall.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    AddHit(UiHitId::ExpClose, canRc);
 
     D2D1_RECT_F sv = D2D1::RectF(cx + cw - 128 * s, cy + ch - 46 * s, cx + cw - 18 * s, cy + ch - 14 * s);
     DrawRoundRect(sv, 6 * s, PtInR(state.mousePt, sv) ? th.accentHover : th.accent, D2D1::ColorF(0, 0, 0, 0), 0);
@@ -2425,9 +2899,12 @@ void D2DRenderer::RenderPrintModal(const Canvas& canvas, const RenderState& stat
     }
 
     // Header
-    DrawTextStr(L"Print Preview", D2D1::RectF(cx + 18 * s, cy + 12 * s, cx + cw - 48 * s, cy + 40 * s), m_fmtTitle.Get(), th.text);
-    D2D1_RECT_F cl = D2D1::RectF(cx + cw - 38 * s, cy + 12 * s, cx + cw - 12 * s, cy + 36 * s);
-    DrawTextStr(L"X", cl, m_fmtCenter.Get(), th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    D2D1_COLOR_F activeTxt = th.isDark ? th.accentHover : th.accent;
+    DrawTextStr(L"Print Preview", D2D1::RectF(cx + 18 * s, cy + 12 * s, cx + cw - 48 * s, cy + 38 * s), m_fmtTitle.Get(), th.text);
+    D2D1_RECT_F cl = D2D1::RectF(cx + cw - 40 * s, cy + 12 * s, cx + cw - 14 * s, cy + 38 * s);
+    bool clHov = PtInR(state.mousePt, cl);
+    DrawRoundRect(cl, 5 * s, clHov ? th.controlHover : D2D1::ColorF(0, 0, 0, 0), D2D1::ColorF(0, 0, 0, 0), 0);
+    DrawTextStr(L"✕", cl, m_fmtCenter.Get(), clHov ? th.text : th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     AddHit(UiHitId::PrtClose, cl);
 
     // Right controls panel
@@ -2435,8 +2912,10 @@ void D2DRenderer::RenderPrintModal(const Canvas& canvas, const RenderState& stat
     float rw = cw - prevW - 36 * s;
     float ry = cy + 50 * s;
     auto seg = [&](D2D1_RECT_F rc, const wchar_t* lbl, bool active, UiHitId id) {
-        DrawRoundRect(rc, 5 * s, active ? th.controlActive : th.controlBg, active ? th.accent : th.border, 1.0f);
-        DrawTextStr(lbl, rc, m_fmtSmall.Get(), active ? th.accent : th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        bool hov = PtInR(state.mousePt, rc);
+        DrawRoundRect(rc, 5 * s, active ? th.controlActive : (hov ? th.controlHover : th.controlBg),
+                      active ? th.accent : (hov ? th.textMuted : th.border), 1.0f);
+        DrawTextStr(lbl, rc, m_fmtSmall.Get(), active ? activeTxt : th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
         AddHit(id, rc);
     };
 
@@ -2484,25 +2963,37 @@ void D2DRenderer::RenderPrintModal(const Canvas& canvas, const RenderState& stat
     seg(D2D1::RectF(rx + rw - 26 * s, ry, rx + rw, ry + 26 * s), L"+", false, UiHitId::PrtCopiesPlus);
 
     D2D1_RECT_F sysBtn = D2D1::RectF(rx, cy + ch - 84 * s, rx + rw, cy + ch - 54 * s);
-    DrawRoundRect(sysBtn, 5 * s, th.controlBg, th.border, 1.0f);
+    bool sysHov = PtInR(state.mousePt, sysBtn);
+    DrawRoundRect(sysBtn, 5 * s, sysHov ? th.controlHover : th.controlBg, sysHov ? th.textMuted : th.border, 1.0f);
     DrawTextStr(L"System Print Dialog...", sysBtn, m_fmtSmall.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
     AddHit(UiHitId::PrtSysDlg, sysBtn);
 
-    D2D1_RECT_F goBtn = D2D1::RectF(rx, cy + ch - 48 * s, rx + rw, cy + ch - 16 * s);
+    float halfBtn = (rw - 8 * s) * 0.5f;
+    D2D1_RECT_F canBtn = D2D1::RectF(rx, cy + ch - 48 * s, rx + halfBtn, cy + ch - 16 * s);
+    bool canHov = PtInR(state.mousePt, canBtn);
+    DrawRoundRect(canBtn, 6 * s, canHov ? th.controlHover : th.controlBg, canHov ? th.textMuted : th.border, 1.0f);
+    DrawTextStr(L"Cancel", canBtn, m_fmtSmall.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    AddHit(UiHitId::PrtClose, canBtn);
+
+    D2D1_RECT_F goBtn = D2D1::RectF(rx + halfBtn + 8 * s, cy + ch - 48 * s, rx + rw, cy + ch - 16 * s);
     DrawRoundRect(goBtn, 6 * s, PtInR(state.mousePt, goBtn) ? th.accentHover : th.accent, D2D1::ColorF(0, 0, 0, 0), 0);
     DrawTextStr(L"Print", goBtn, m_fmtBold.Get(), D2D1::ColorF(1, 1, 1, 1), DWRITE_TEXT_ALIGNMENT_CENTER);
     AddHit(UiHitId::PrtExecute, goBtn);
 
-    // Dropdowns drawn last
+    // Dropdowns drawn last (scrollable when > 8 printers)
     if (ps.openDropdown == PrintDropdownState::Printer && !ps.printers.empty()) {
         float ih = 26 * s;
-        D2D1_RECT_F lr = D2D1::RectF(pdd.left, pdd.bottom + 2 * s, pdd.right, pdd.bottom + 2 * s + ih * std::min<size_t>(ps.printers.size(), 8));
+        int total = static_cast<int>(ps.printers.size());
+        int vis = std::min(total, 8);
+        int scroll = std::clamp(ps.printerScroll, 0, std::max(0, total - vis));
+        D2D1_RECT_F lr = D2D1::RectF(pdd.left, pdd.bottom + 2 * s, pdd.right, pdd.bottom + 2 * s + ih * vis);
         DrawRoundRect(lr, 5 * s, th.cardBg, th.accent, 1.0f);
-        for (size_t i = 0; i < std::min<size_t>(ps.printers.size(), 8); ++i) {
-            D2D1_RECT_F ir = D2D1::RectF(lr.left + 2, lr.top + i * ih, lr.right - 2, lr.top + (i + 1) * ih);
+        for (int i = 0; i < vis; ++i) {
+            int idx = scroll + i;
+            D2D1_RECT_F ir = D2D1::RectF(lr.left + 2, lr.top + i * ih, lr.right - (total > vis ? 9 * s : 2.0f), lr.top + (i + 1) * ih);
             if (PtInR(state.mousePt, ir)) { SetColor(th.controlHover); m_d2dContext->FillRectangle(ir, m_brush.Get()); }
-            DrawTextStr(ps.printers[i], D2D1::RectF(ir.left + 8 * s, ir.top, ir.right, ir.bottom), m_fmtSmall.Get(), th.text);
-            AddHit(UiHitId::PrtDropItem, ir, static_cast<int>(i));
+            DrawTextStr(ps.printers[idx], D2D1::RectF(ir.left + 8 * s, ir.top, ir.right, ir.bottom), m_fmtSmall.Get(), th.text);
+            AddHit(UiHitId::PrtDropItem, ir, idx);
         }
     } else if (ps.openDropdown == PrintDropdownState::PaperSize) {
         float ih = 24 * s;
@@ -2521,73 +3012,170 @@ void D2DRenderer::RenderRecentModal(const RenderState& state, const ThemeColors&
     float s = m_dpiScale;
     DrawModalBackdrop(m_d2dContext.Get(), m_brush.Get(), m_width, m_height);
 
-    float cw = 520 * s, ch = 360 * s;
+    float cw = 540 * s, ch = 394 * s;
     float cx = (m_width - cw) * 0.5f, cy = (m_height - ch) * 0.5f;
     D2D1_RECT_F card = D2D1::RectF(cx, cy, cx + cw, cy + ch);
     DrawRoundRect(card, 10 * s, th.cardBg, th.border, 1.0f);
     AddHit(UiHitId::RecCard, card);
 
-    DrawTextStr(L"Recent Files", D2D1::RectF(cx + 18 * s, cy + 12 * s, cx + cw - 48 * s, cy + 40 * s), m_fmtTitle.Get(), th.text);
-    D2D1_RECT_F cl = D2D1::RectF(cx + cw - 38 * s, cy + 12 * s, cx + cw - 12 * s, cy + 36 * s);
-    DrawTextStr(L"X", cl, m_fmtCenter.Get(), th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    DrawTextStr(L"Recent Files", D2D1::RectF(cx + 18 * s, cy + 12 * s, cx + cw - 48 * s, cy + 38 * s), m_fmtTitle.Get(), th.text);
+    D2D1_RECT_F cl = D2D1::RectF(cx + cw - 40 * s, cy + 12 * s, cx + cw - 14 * s, cy + 38 * s);
+    bool clHov = PtInR(state.mousePt, cl);
+    DrawRoundRect(cl, 5 * s, clHov ? th.controlHover : D2D1::ColorF(0, 0, 0, 0), D2D1::ColorF(0, 0, 0, 0), 0);
+    DrawTextStr(L"✕", cl, m_fmtCenter.Get(), clHov ? th.text : th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     AddHit(UiHitId::RecClose, cl);
 
+    bool anyMissing = false;
     if (state.recentFiles.empty()) {
-        DrawTextStr(L"No recent images yet.", D2D1::RectF(cx + 20 * s, cy + 80 * s, cx + cw - 20 * s, cy + 120 * s), m_fmtUi.Get(), th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
-        return;
+        DrawTextStr(L"No recent images yet.", D2D1::RectF(cx + 20 * s, cy + 120 * s, cx + cw - 20 * s, cy + 160 * s), m_fmtUi.Get(), th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    } else {
+        float ry = cy + 48 * s;
+        float ih = 27 * s;
+        for (size_t i = 0; i < state.recentFiles.size() && i < 10; ++i) {
+            bool exists = PathUtils::FileExists(state.recentFiles[i]);
+            if (!exists) anyMissing = true;
+            D2D1_RECT_F ir = D2D1::RectF(cx + 14 * s, ry, cx + cw - 14 * s, ry + ih);
+            if (PtInR(state.mousePt, ir)) DrawRoundRect(ir, 4 * s, th.controlHover, D2D1::ColorF(0, 0, 0, 0), 0);
+            std::wstring lbl = exists ? state.recentFiles[i] : (state.recentFiles[i] + L"  (missing)");
+            DrawTextStr(lbl, D2D1::RectF(ir.left + 8 * s, ir.top, ir.right - 8 * s, ir.bottom), m_fmtSmall.Get(), exists ? th.text : th.textMuted);
+            AddHit(UiHitId::RecItem, ir, static_cast<int>(i));
+            ry += ih + 2 * s;
+        }
     }
 
-    float ry = cy + 50 * s;
-    float ih = 28 * s;
-    for (size_t i = 0; i < state.recentFiles.size() && i < 10; ++i) {
-        D2D1_RECT_F ir = D2D1::RectF(cx + 14 * s, ry, cx + cw - 14 * s, ry + ih);
-        if (PtInR(state.mousePt, ir)) DrawRoundRect(ir, 4 * s, th.controlHover, D2D1::ColorF(0, 0, 0, 0), 0);
-        DrawTextStr(state.recentFiles[i], D2D1::RectF(ir.left + 8 * s, ir.top, ir.right - 8 * s, ir.bottom), m_fmtSmall.Get(), th.text);
-        AddHit(UiHitId::RecItem, ir, static_cast<int>(i));
-        ry += ih + 2 * s;
+    // Footer: Remove Missing | Clear List | Close
+    if (!state.recentFiles.empty()) {
+        D2D1_RECT_F clrRc = D2D1::RectF(cx + 18 * s, cy + ch - 44 * s, cx + 104 * s, cy + ch - 14 * s);
+        bool clrHov = PtInR(state.mousePt, clrRc);
+        DrawRoundRect(clrRc, 5 * s, clrHov ? D2D1::ColorF(th.danger.r, th.danger.g, th.danger.b, 0.18f) : th.controlBg,
+                      clrHov ? th.danger : th.border, 1.0f);
+        DrawTextStr(L"Clear List", clrRc, m_fmtSmall.Get(), clrHov ? th.danger : th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        AddHit(UiHitId::RecClear, clrRc);
+
+        if (anyMissing) {
+            D2D1_RECT_F prnRc = D2D1::RectF(cx + 112 * s, cy + ch - 44 * s, cx + 228 * s, cy + ch - 14 * s);
+            bool prnHov = PtInR(state.mousePt, prnRc);
+            DrawRoundRect(prnRc, 5 * s, prnHov ? th.controlHover : th.controlBg, prnHov ? th.accent : th.border, 1.0f);
+            DrawTextStr(L"Remove Missing", prnRc, m_fmtSmall.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            AddHit(UiHitId::RecPrune, prnRc);
+        }
     }
+    D2D1_RECT_F closeRc = D2D1::RectF(cx + cw - 98 * s, cy + ch - 44 * s, cx + cw - 18 * s, cy + ch - 14 * s);
+    bool cHov = PtInR(state.mousePt, closeRc);
+    DrawRoundRect(closeRc, 6 * s, cHov ? th.controlHover : th.controlBg, cHov ? th.textMuted : th.border, 1.0f);
+    DrawTextStr(L"Close", closeRc, m_fmtSmall.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    AddHit(UiHitId::RecClose, closeRc);
 }
 
-void D2DRenderer::RenderHelpModal(const RenderState& /*state*/, const ThemeColors& th) {
+void D2DRenderer::RenderAdjustBCModal(const RenderState& state, const ThemeColors& th) {
+    float s = m_dpiScale;
+    // Light semi-transparent backdrop so the live canvas adjustment remains clearly visible underneath
+    m_brush->SetColor(D2D1::ColorF(0, 0, 0, 0.22f));
+    m_d2dContext->FillRectangle(D2D1::RectF(0, 0, static_cast<float>(m_width), static_cast<float>(m_height)), m_brush.Get());
+
+    float cw = 392 * s, ch = 236 * s;
+    float cx = (m_width - cw) * 0.5f, cy = (m_height - ch) * 0.5f;
+    D2D1_RECT_F card = D2D1::RectF(cx, cy, cx + cw, cy + ch);
+    DrawRoundRect(card, 10 * s, th.cardBg, th.border, 1.0f);
+    AddHit(UiHitId::BcCard, card);
+
+    DrawTextStr(L"Brightness & Contrast", D2D1::RectF(cx + 18 * s, cy + 12 * s, cx + cw - 48 * s, cy + 38 * s), m_fmtTitle.Get(), th.text);
+    D2D1_RECT_F cl = D2D1::RectF(cx + cw - 40 * s, cy + 12 * s, cx + cw - 14 * s, cy + 38 * s);
+    bool clHov = PtInR(state.mousePt, cl);
+    DrawRoundRect(cl, 5 * s, clHov ? th.controlHover : D2D1::ColorF(0, 0, 0, 0), D2D1::ColorF(0, 0, 0, 0), 0);
+    DrawTextStr(L"✕", cl, m_fmtCenter.Get(), clHov ? th.text : th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    AddHit(UiHitId::BcClose, cl);
+
+    auto drawRow = [&](float ry, const wchar_t* lbl, int val, UiHitId minusId, UiHitId sliderId, UiHitId plusId) {
+        wchar_t vbuf[32];
+        wsprintfW(vbuf, L"%s%d", val > 0 ? L"+" : L"", val);
+        DrawTextStr(lbl, D2D1::RectF(cx + 18 * s, ry, cx + 160 * s, ry + 18 * s), m_fmtSmall.Get(), th.textMuted);
+        DrawTextStr(vbuf, D2D1::RectF(cx + cw - 90 * s, ry, cx + cw - 18 * s, ry + 18 * s), m_fmtMono.Get(), th.text, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+        float by = ry + 22 * s;
+        D2D1_RECT_F mRc = D2D1::RectF(cx + 18 * s, by, cx + 44 * s, by + 24 * s);
+        DrawRoundRect(mRc, 4 * s, PtInR(state.mousePt, mRc) ? th.controlHover : th.controlBg, th.border, 1.0f);
+        DrawTextStr(L"-", mRc, m_fmtCenter.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        AddHit(minusId, mRc);
+
+        D2D1_RECT_F sRc = D2D1::RectF(cx + 52 * s, by, cx + cw - 52 * s, by + 24 * s);
+        DrawSlider(sRc, (val + 100) / 200.0f, th);
+        AddHit(sliderId, sRc);
+
+        D2D1_RECT_F pRc = D2D1::RectF(cx + cw - 44 * s, by, cx + cw - 18 * s, by + 24 * s);
+        DrawRoundRect(pRc, 4 * s, PtInR(state.mousePt, pRc) ? th.controlHover : th.controlBg, th.border, 1.0f);
+        DrawTextStr(L"+", pRc, m_fmtCenter.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        AddHit(plusId, pRc);
+    };
+
+    drawRow(cy + 50 * s,  L"Brightness", state.bcBrightness, UiHitId::BcBriMinus, UiHitId::BcBriSlider, UiHitId::BcBriPlus);
+    drawRow(cy + 112 * s, L"Contrast",   state.bcContrast,   UiHitId::BcConMinus, UiHitId::BcConSlider, UiHitId::BcConPlus);
+
+    bool changed = (state.bcBrightness != 0 || state.bcContrast != 0);
+    D2D1_RECT_F rstRc = D2D1::RectF(cx + 18 * s, cy + ch - 46 * s, cx + 86 * s, cy + ch - 14 * s);
+    bool rstHov = changed && PtInR(state.mousePt, rstRc);
+    DrawRoundRect(rstRc, 6 * s,
+                  !changed ? D2D1::ColorF(th.controlBg.r, th.controlBg.g, th.controlBg.b, 0.55f) : (rstHov ? th.controlHover : th.controlBg),
+                  !changed ? D2D1::ColorF(th.border.r, th.border.g, th.border.b, 0.65f) : (rstHov ? th.accent : th.border), 1.0f);
+    DrawTextStr(L"Reset", rstRc, m_fmtSmall.Get(), changed ? th.text : th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    if (changed) AddHit(UiHitId::BcReset, rstRc);
+
+    D2D1_RECT_F canRc = D2D1::RectF(cx + cw - 196 * s, cy + ch - 46 * s, cx + cw - 116 * s, cy + ch - 14 * s);
+    bool canHov = PtInR(state.mousePt, canRc);
+    DrawRoundRect(canRc, 6 * s, canHov ? th.controlHover : th.controlBg, canHov ? th.textMuted : th.border, 1.0f);
+    DrawTextStr(L"Cancel", canRc, m_fmtSmall.Get(), th.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+    AddHit(UiHitId::BcClose, canRc);
+
+    D2D1_RECT_F okRc = D2D1::RectF(cx + cw - 108 * s, cy + ch - 46 * s, cx + cw - 18 * s, cy + ch - 14 * s);
+    DrawRoundRect(okRc, 6 * s, PtInR(state.mousePt, okRc) ? th.accentHover : th.accent, D2D1::ColorF(0, 0, 0, 0), 0);
+    DrawTextStr(L"Apply", okRc, m_fmtBold.Get(), D2D1::ColorF(1, 1, 1, 1), DWRITE_TEXT_ALIGNMENT_CENTER);
+    AddHit(UiHitId::BcApply, okRc);
+}
+
+void D2DRenderer::RenderHelpModal(const RenderState& state, const ThemeColors& th) {
     float s = m_dpiScale;
     DrawModalBackdrop(m_d2dContext.Get(), m_brush.Get(), m_width, m_height);
 
-    float cw = 550 * s, ch = 490 * s;
+    float cw = 568 * s, ch = 532 * s;
     float cx = (m_width - cw) * 0.5f, cy = (m_height - ch) * 0.5f;
     D2D1_RECT_F card = D2D1::RectF(cx, cy, cx + cw, cy + ch);
     DrawRoundRect(card, 10 * s, th.cardBg, th.border, 1.0f);
     AddHit(UiHitId::HelpCard, card);
 
-    DrawTextStr(L"Keyboard Shortcuts", D2D1::RectF(cx + 18 * s, cy + 12 * s, cx + cw - 48 * s, cy + 40 * s), m_fmtTitle.Get(), th.text);
-    D2D1_RECT_F cl = D2D1::RectF(cx + cw - 38 * s, cy + 12 * s, cx + cw - 12 * s, cy + 36 * s);
-    DrawTextStr(L"X", cl, m_fmtCenter.Get(), th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    DrawTextStr(L"Keyboard Shortcuts", D2D1::RectF(cx + 18 * s, cy + 12 * s, cx + cw - 48 * s, cy + 38 * s), m_fmtTitle.Get(), th.text);
+    D2D1_RECT_F cl = D2D1::RectF(cx + cw - 40 * s, cy + 12 * s, cx + cw - 14 * s, cy + 38 * s);
+    bool clHov = PtInR(state.mousePt, cl);
+    DrawRoundRect(cl, 5 * s, clHov ? th.controlHover : D2D1::ColorF(0, 0, 0, 0), D2D1::ColorF(0, 0, 0, 0), 0);
+    DrawTextStr(L"✕", cl, m_fmtCenter.Get(), clHov ? th.text : th.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     AddHit(UiHitId::HelpClose, cl);
 
     static const std::pair<const wchar_t*, const wchar_t*> kKeys[] = {
         { L"Ctrl+N / Ctrl+O",       L"New Canvas / Open Image (incl. WebP)" },
-        { L"Ctrl+Shift+V",          L"New Canvas Directly from Clipboard" },
+        { L"Ctrl+Shift+V / F12",    L"New from Clipboard / New from Screen Capture" },
+        { L"Ctrl+Shift+O",          L"Insert Image as Floating Layer (or Shift+Drop)" },
         { L"Ctrl+S / Ctrl+Shift+S", L"Save / Save As & Export Modal" },
         { L"Ctrl+P / Ctrl+R",       L"Print Preview / Recent Files" },
         { L"Ctrl+Z / Y / Shift+Z",  L"Undo / Redo" },
         { L"Ctrl+C / X / V",        L"Copy / Cut / Paste (PNG + DIBV5 alpha)" },
-        { L"Ctrl+A / Delete",       L"Select All / Clear Selection to Transparent" },
+        { L"Ctrl+A / Ctrl+Drag",    L"Select All / Clone Active Selection" },
         { L"Arrows / Shift+Arrows", L"Nudge Selection 1 px / 10 px" },
-        { L"Ctrl+E",                L"Resize Image / Canvas" },
-        { L"Ctrl+G / Ctrl+Shift+R", L"Toggle Pixel Grid / Toggle Rulers" },
+        { L"Ctrl+E / Ctrl+Shift+T", L"Resize Image or Canvas / Trim Transparent" },
+        { L"F11 / Ctrl+G / Shift+R",L"Full Screen / Toggle Grid / Toggle Rulers" },
         { L"P B E G I S T",         L"Pencil, Brush, Eraser, Fill, Picker, Select, Text" },
-        { L"L U R O Y A Z / X",     L"Line, Rect, RoundRect, Ellipse, Tri, Arrow, Zoom / Swap" },
+        { L"L U R O Y A C N Z / X", L"Line, Rect, RRect, Ellipse, Tri, Arrow, Curve, Poly, Zoom" },
+        { L"Right-Drag (Eraser)",   L"Color-Replacer (replaces Color 1 with Color 2)" },
         { L"[ / ] (Shift faster)",  L"Decrease / Increase Active Tool Size" },
-        { L"Shift+Click (Draw)",    L"Draw Straight Line from Last Point" },
-        { L"Shift+Drag (Shapes)",   L"Constrain Square / Circle / 45° Line" },
-        { L"Ctrl+Wheel / + / -",    L"Cursor-centered Zoom (Ctrl+0 Fit, Ctrl+1 100%)" },
-        { L"Space+Drag / MidDrag",  L"Pan Canvas" },
-        { L"Ctrl+Enter / Esc / F1", L"Commit Text / Cancel Selection or Modal / Help" },
+        { L"Shift+Click / Drag",    L"Straight Line / Constrain Shape & Aspect Ratio" },
+        { L"Enter / Esc (Shapes)",  L"Commit Interactive Shape / Cancel Shape or Modal" },
+        { L"Ctrl+Wheel / Space+Drag",L"Cursor-centered Zoom / Pan Canvas" },
+        { L"Alt+F E V I H / F1",    L"Open Top Menus / Show Keyboard Shortcuts" },
     };
 
-    float ry = cy + 48 * s;
+    float ry = cy + 46 * s;
+    D2D1_COLOR_F keyCol = th.isDark ? th.accentHover : th.accent;
     for (const auto& kv : kKeys) {
-        DrawTextStr(kv.first, D2D1::RectF(cx + 18 * s, ry, cx + 210 * s, ry + 22 * s), m_fmtMono.Get(), th.accent);
-        DrawTextStr(kv.second, D2D1::RectF(cx + 214 * s, ry, cx + cw - 18 * s, ry + 22 * s), m_fmtSmall.Get(), th.text);
-        ry += 23.5f * s;
+        DrawTextStr(kv.first, D2D1::RectF(cx + 18 * s, ry, cx + 220 * s, ry + 22 * s), m_fmtMono.Get(), keyCol);
+        DrawTextStr(kv.second, D2D1::RectF(cx + 224 * s, ry, cx + cw - 18 * s, ry + 22 * s), m_fmtSmall.Get(), th.text);
+        ry += 24.5f * s;
     }
 }

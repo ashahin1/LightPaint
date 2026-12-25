@@ -3,6 +3,7 @@
 
 namespace {
     constexpr UINT_PTR kTimerCaret = 1;
+    constexpr UINT_PTR kTimerSpinRepeat = 2;
     constexpr wchar_t kWndClass[] = L"LightPaintMainWindow";
 
     // Dark mode undocumented uxtheme ordinals (Windows 10 1903+ / Windows 11)
@@ -16,10 +17,13 @@ namespace {
     enum MenuCmd : UINT {
         IDM_FILE_NEW = 1001,
         IDM_FILE_NEW_CLIP,
+        IDM_FILE_CAPTURE,
         IDM_FILE_OPEN,
+        IDM_FILE_INSERT,
         IDM_FILE_RECENT,
         IDM_FILE_SAVE,
         IDM_FILE_SAVEAS,
+        IDM_FILE_WALLPAPER,
         IDM_FILE_PRINT,
         IDM_FILE_EXIT,
 
@@ -37,18 +41,24 @@ namespace {
         IDM_VIEW_ZOOMFIT,
         IDM_VIEW_GRID,
         IDM_VIEW_RULERS,
+        IDM_VIEW_FULLSCREEN,
         IDM_VIEW_THEME_AUTO,
         IDM_VIEW_THEME_LIGHT,
         IDM_VIEW_THEME_DARK,
 
         IDM_IMG_RESIZE = 1301,
         IDM_IMG_CROP,
+        IDM_IMG_TRIM,
         IDM_IMG_ROT90,
         IDM_IMG_ROT270,
         IDM_IMG_ROT180,
         IDM_IMG_FLIPH,
         IDM_IMG_FLIPV,
+        IDM_IMG_BC,
+        IDM_IMG_GRAYSCALE,
         IDM_IMG_INVERT,
+        IDM_IMG_PIXELATE,
+        IDM_IMG_BLUR,
         IDM_IMG_CLEAR_TRANS,
         IDM_IMG_CLEAR_WHITE,
 
@@ -119,6 +129,96 @@ namespace {
         rm.activeField = field;
         rm.editBuffer = std::to_wstring(field == 1 ? rm.width : rm.height);
         rm.selectAll = false;
+    }
+
+    void StepNewField(NewCanvasModalState& nm, int field, int delta) {
+        if (nm.activeField == 1 && !nm.editBuffer.empty()) nm.width = std::clamp<uint32_t>(_wtoi(nm.editBuffer.c_str()), 1u, 8192u);
+        if (nm.activeField == 2 && !nm.editBuffer.empty()) nm.height = std::clamp<uint32_t>(_wtoi(nm.editBuffer.c_str()), 1u, 8192u);
+        int cur = (field == 1) ? static_cast<int>(nm.width) : static_cast<int>(nm.height);
+        uint32_t next = static_cast<uint32_t>(std::clamp(cur + delta, 1, 8192));
+        if (field == 1) nm.width = next;
+        else nm.height = next;
+        nm.activeField = field;
+        nm.editBuffer = std::to_wstring(next);
+        nm.selectAll = false;
+    }
+
+    uint8_t GetPickerChannel(uint32_t bgra, int field) {
+        if (field == 1) return Pixel::R(bgra);
+        if (field == 2) return Pixel::G(bgra);
+        if (field == 3) return Pixel::B(bgra);
+        return Pixel::A(bgra);
+    }
+
+    uint32_t SetPickerChannel(uint32_t bgra, int field, uint8_t v) {
+        uint8_t r = Pixel::R(bgra), g = Pixel::G(bgra), b = Pixel::B(bgra), a = Pixel::A(bgra);
+        if (field == 1) r = v;
+        else if (field == 2) g = v;
+        else if (field == 3) b = v;
+        else if (field == 4) a = v;
+        return Pixel::MakeBgra(r, g, b, a);
+    }
+
+    void CommitPickerInputs(ColorPickerState& cp) {
+        if (cp.editingHex) {
+            uint32_t col = 0;
+            if (ColorConv::HexToBgra(cp.hexBuffer, col)) cp.hsva = ColorConv::BgraToHsva(col);
+            cp.editingHex = false;
+        } else if (cp.activeRgbaField >= 1 && cp.activeRgbaField <= 4 && !cp.rgbaBuffer.empty()) {
+            uint32_t cur = ColorConv::HsvaToBgra(cp.hsva);
+            uint8_t v = static_cast<uint8_t>(std::clamp(_wtoi(cp.rgbaBuffer.c_str()), 0, 255));
+            cur = SetPickerChannel(cur, cp.activeRgbaField, v);
+            cp.hsva = ColorConv::BgraToHsva(cur);
+        }
+        cp.activeRgbaField = 0;
+        cp.rgbaBuffer.clear();
+        cp.selectAll = false;
+        cp.hexBuffer = ColorConv::BgraToHex(ColorConv::HsvaToBgra(cp.hsva), true);
+    }
+
+    void StepPickerChannel(ColorPickerState& cp, int field, int delta) {
+        if (cp.editingHex || (cp.activeRgbaField != 0 && cp.activeRgbaField != field)) {
+            CommitPickerInputs(cp);
+        } else if (cp.activeRgbaField == field && !cp.rgbaBuffer.empty()) {
+            uint32_t cur = ColorConv::HsvaToBgra(cp.hsva);
+            uint8_t v = static_cast<uint8_t>(std::clamp(_wtoi(cp.rgbaBuffer.c_str()), 0, 255));
+            cp.hsva = ColorConv::BgraToHsva(SetPickerChannel(cur, field, v));
+        }
+        uint32_t cur = ColorConv::HsvaToBgra(cp.hsva);
+        int next = std::clamp(static_cast<int>(GetPickerChannel(cur, field)) + delta, 0, 255);
+        cur = SetPickerChannel(cur, field, static_cast<uint8_t>(next));
+        cp.hsva = ColorConv::BgraToHsva(cur);
+        cp.editingHex = false;
+        cp.activeRgbaField = field;
+        cp.rgbaBuffer = std::to_wstring(next);
+        cp.selectAll = false;
+        cp.hexBuffer = ColorConv::BgraToHex(cur, true);
+    }
+
+    void TranslateShape(ShapePreview& p, const ShapePreview& src, float dx, float dy) {
+        p.x0 = src.x0 + dx; p.y0 = src.y0 + dy;
+        p.x1 = src.x1 + dx; p.y1 = src.y1 + dy;
+        p.cx1 = src.cx1 + dx; p.cy1 = src.cy1 + dy;
+        p.cx2 = src.cx2 + dx; p.cy2 = src.cy2 + dy;
+        p.polyPoints = src.polyPoints;
+        for (auto& v : p.polyPoints) { v.x += dx; v.y += dy; }
+    }
+
+    bool IsRepeatableHit(UiHitId id) {
+        switch (id) {
+            case UiHitId::ResizeWUp: case UiHitId::ResizeWDown:
+            case UiHitId::ResizeHUp: case UiHitId::ResizeHDown:
+            case UiHitId::NewWUp:    case UiHitId::NewWDown:
+            case UiHitId::NewHUp:    case UiHitId::NewHDown:
+            case UiHitId::CtxSizeMinus:  case UiHitId::CtxSizePlus:
+            case UiHitId::ExpQualMinus:  case UiHitId::ExpQualPlus:
+            case UiHitId::PrtCopiesMinus: case UiHitId::PrtCopiesPlus:
+            case UiHitId::BcBriMinus:    case UiHitId::BcBriPlus:
+            case UiHitId::BcConMinus:    case UiHitId::BcConPlus:
+                return true;
+            default:
+                return false;
+        }
     }
 }
 
@@ -196,6 +296,7 @@ bool AppWindow::Create(int nCmdShow, const std::wstring& initialFile) {
     m_state.showRulers = m_settings.showRulers;
     m_tools.pencilAntiAlias = m_settings.pencilAntiAlias;
     m_tools.eyedropperAutoReturn = m_settings.eyedropperAutoReturn;
+    m_tools.recentColors = m_settings.recentColors;
     m_state.recentFiles = m_settings.recentFiles;
 
     WNDCLASSEXW wc = {};
@@ -316,6 +417,7 @@ void AppWindow::SetZoomCentered(float newZoom, POINT anchorPt) {
 
 bool AppWindow::ConfirmDiscardIfModified() {
     CommitTextEditor();
+    CommitPendingShape();
     CommitFloatingSelection();
     if (!m_state.isModified) return true;
     int res = MessageBoxW(m_hWnd,
@@ -329,16 +431,23 @@ bool AppWindow::ConfirmDiscardIfModified() {
     return true;
 }
 
+void AppWindow::SaveRecentColors() {
+    m_settings.recentColors = m_tools.recentColors;
+    m_settings.Save();
+}
+
 void AppWindow::NewDocument(uint32_t w, uint32_t h, bool transparentBg) {
     uint32_t fill = transparentBg ? 0x00000000u : 0xFFFFFFFFu;
     m_canvas.Create(w, h, fill);
     m_history.Clear();
     m_tools.selection.Reset();
+    m_tools.lassoPath.clear();
     m_tools.textEditor.Reset();
-    m_tools.shapePreview.active = false;
+    m_tools.shapePreview.Reset();
     m_tools.hasLastStrokeEnd = false;
     m_currentPath.clear();
     m_canSaveDirectly = false;
+    m_state.sourceFormatIsWebp = false;
     m_currentSaveFormat = ExportFormat::Png;
     m_renderer.InvalidateCanvasBitmap();
     ResetViewFit();
@@ -357,11 +466,85 @@ void AppWindow::NewFromClipboard() {
     m_history.Clear();
     m_history.MarkUnsaved();
     m_tools.selection.Reset();
+    m_tools.lassoPath.clear();
     m_tools.textEditor.Reset();
-    m_tools.shapePreview.active = false;
+    m_tools.shapePreview.Reset();
     m_tools.hasLastStrokeEnd = false;
     m_currentPath.clear();
     m_canSaveDirectly = false;
+    m_state.sourceFormatIsWebp = false;
+    m_currentSaveFormat = ExportFormat::Png;
+    m_renderer.InvalidateCanvasBitmap();
+    ResetViewFit();
+    MarkModified(true);
+}
+
+void AppWindow::CaptureScreen() {
+    if (!ConfirmDiscardIfModified()) return;
+
+    bool wasVisible = IsWindowVisible(m_hWnd) != FALSE;
+    if (wasVisible) {
+        ShowWindow(m_hWnd, SW_HIDE);
+        DwmFlush();
+        Sleep(180);
+    }
+
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+    int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+
+    HDC hScreen = GetDC(nullptr);
+    HDC hMem = CreateCompatibleDC(hScreen);
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = vw;
+    bmi.bmiHeader.biHeight = -vh; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP hBmp = CreateDIBSection(hScreen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    bool ok = false;
+    std::vector<uint32_t> pix;
+    if (hBmp && bits) {
+        HGDIOBJ old = SelectObject(hMem, hBmp);
+        if (BitBlt(hMem, 0, 0, vw, vh, hScreen, vx, vy, SRCCOPY | CAPTUREBLT)) {
+            pix.resize(static_cast<size_t>(vw) * static_cast<size_t>(vh));
+            const uint32_t* src = static_cast<const uint32_t*>(bits);
+            for (size_t i = 0; i < pix.size(); ++i) {
+                pix[i] = src[i] | 0xFF000000u;
+            }
+            ok = true;
+        }
+        SelectObject(hMem, old);
+    }
+    if (hBmp) DeleteObject(hBmp);
+    if (hMem) DeleteDC(hMem);
+    if (hScreen) ReleaseDC(nullptr, hScreen);
+
+    if (wasVisible) {
+        ShowWindow(m_hWnd, SW_SHOW);
+        SetForegroundWindow(m_hWnd);
+    }
+
+    if (!ok) {
+        MessageBoxW(m_hWnd, L"Failed to capture the desktop screen.", L"LightPaint", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    m_canvas.SetPixels(static_cast<uint32_t>(vw), static_cast<uint32_t>(vh), pix);
+    m_history.Clear();
+    m_history.MarkUnsaved();
+    m_tools.selection.Reset();
+    m_tools.lassoPath.clear();
+    m_tools.textEditor.Reset();
+    m_tools.shapePreview.Reset();
+    m_tools.hasLastStrokeEnd = false;
+    m_currentPath.clear();
+    m_canSaveDirectly = false;
+    m_state.sourceFormatIsWebp = false;
     m_currentSaveFormat = ExportFormat::Png;
     m_renderer.InvalidateCanvasBitmap();
     ResetViewFit();
@@ -386,6 +569,34 @@ void AppWindow::OpenFileDialog() {
     }
 }
 
+void AppWindow::InsertImageDialog() {
+    wchar_t fileBuf[MAX_PATH * 2] = {};
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = m_hWnd;
+    ofn.lpstrTitle = L"Insert Image onto Canvas";
+    ofn.lpstrFilter =
+        L"All Supported Images\0*.png;*.jpg;*.jpeg;*.jpe;*.jfif;*.bmp;*.dib;*.gif;*.tif;*.tiff;*.ico;*.webp;*.jxr\0"
+        L"PNG (*.png)\0*.png\0JPEG (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0WebP (*.webp)\0*.webp\0"
+        L"BMP (*.bmp)\0*.bmp\0GIF (*.gif)\0*.gif\0TIFF (*.tif;*.tiff)\0*.tif;*.tiff\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = ARRAYSIZE(fileBuf);
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (GetOpenFileNameW(&ofn)) {
+        InsertImageFromFile(fileBuf);
+    }
+}
+
+bool AppWindow::InsertImageFromFile(const std::wstring& path) {
+    LoadedImage img;
+    if (!ImageIO::LoadFromFile(path, img)) {
+        MessageBoxW(m_hWnd, (L"Could not insert image:\n" + path).c_str(), L"LightPaint", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    PlaceFloatingImage(img.width, img.height, std::move(img.straightBgra));
+    return true;
+}
+
 bool AppWindow::LoadFile(const std::wstring& path) {
     LoadedImage img;
     if (!ImageIO::LoadFromFile(path, img)) {
@@ -397,10 +608,12 @@ bool AppWindow::LoadFile(const std::wstring& path) {
     m_canvas.SetPixels(img.width, img.height, img.straightBgra);
     m_history.Clear();
     m_tools.selection.Reset();
+    m_tools.lassoPath.clear();
     m_tools.textEditor.Reset();
-    m_tools.shapePreview.active = false;
+    m_tools.shapePreview.Reset();
     m_currentPath = path;
     m_canSaveDirectly = img.canSaveDirectly;
+    m_state.sourceFormatIsWebp = (img.formatName == L"WebP");
     m_currentSaveFormat = img.saveFormat;
 
     m_settings.AddRecentFile(path);
@@ -415,6 +628,7 @@ bool AppWindow::LoadFile(const std::wstring& path) {
 
 void AppWindow::SaveDocument(bool forceSaveAs) {
     CommitTextEditor();
+    CommitPendingShape();
     CommitFloatingSelection();
     if (forceSaveAs || m_currentPath.empty() || !m_canSaveDirectly) {
         OpenExportModal();
@@ -433,9 +647,36 @@ void AppWindow::SaveDocument(bool forceSaveAs) {
     }
 }
 
+void AppWindow::SetAsDesktopWallpaper() {
+    CommitTextEditor();
+    CommitPendingShape();
+    CommitFloatingSelection();
+
+    std::wstring dir = AppSettings::GetActiveSettingsDir();
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring wpPath = dir + L"\\wallpaper.png";
+
+    std::vector<uint8_t> bytes;
+    if (!ImageIO::EncodeToMemory(m_canvas.GetPixels(), m_canvas.GetWidth(), m_canvas.GetHeight(),
+                                 ExportFormat::Png, 95, ExportMatte::White, bytes) ||
+        !ImageIO::WriteBytesToFileAtomic(wpPath, bytes)) {
+        MessageBoxW(m_hWnd, L"Failed to write temporary wallpaper image.", L"LightPaint", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    if (!SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, const_cast<LPWSTR>(wpPath.c_str()),
+                               SPIF_UPDATEINIFILE | SPIF_SENDWININICHANGE)) {
+        MessageBoxW(m_hWnd, L"Windows could not update the desktop wallpaper.", L"LightPaint", MB_OK | MB_ICONERROR);
+        return;
+    }
+    MessageBoxW(m_hWnd, L"Canvas has been set as your Windows desktop wallpaper.", L"LightPaint", MB_OK | MB_ICONINFORMATION);
+}
+
 void AppWindow::OpenExportModal() {
     CommitTextEditor();
+    CommitPendingShape();
     CommitFloatingSelection();
+    m_state.fontDropdownOpen = false;
     m_state.activeModal = ActiveModal::Export;
     m_state.exportModal.dropdownOpen = false;
     if (m_canSaveDirectly) {
@@ -484,6 +725,7 @@ void AppWindow::ExecuteExportSave() {
 
     m_currentPath = fileBuf;
     m_canSaveDirectly = true;
+    m_state.sourceFormatIsWebp = false;
     m_currentSaveFormat = em.format;
     m_settings.AddRecentFile(m_currentPath);
     m_settings.Save();
@@ -493,8 +735,40 @@ void AppWindow::ExecuteExportSave() {
     MarkModified(false);
 }
 
+void AppWindow::CommitPendingShape() {
+    auto& p = m_tools.shapePreview;
+    if (!p.active) return;
+    bool canCommit = true;
+    if (p.tool == ToolType::Polygon) {
+        p.buildingPolygon = false;
+        canCommit = (p.polyPoints.size() >= 2);
+    }
+    if (canCommit) {
+        RECT dr = {};
+        std::vector<uint32_t> before, after;
+        if (ImageIO::RasterizeShape(m_renderer.GetD2DFactory(), m_canvas, p, dr, before, after)) {
+            m_history.PushPatch(dr, std::move(before), std::move(after));
+            MarkModified(true);
+        }
+    }
+    p.Reset();
+    m_shapeDragHandle = -1;
+    Invalidate();
+}
+
+void AppWindow::SyncPendingShapeStyle() {
+    auto& p = m_tools.shapePreview;
+    if (!p.active) return;
+    p.strokeColor = m_drawRightButton ? m_tools.secondaryColor : m_tools.primaryColor;
+    p.fillColor = m_drawRightButton ? m_tools.primaryColor : m_tools.secondaryColor;
+    p.strokeWidth = m_tools.shapeStrokeWidth;
+    p.style = m_tools.shapeStyle;
+    p.antiAlias = m_tools.shapeAntiAlias;
+}
+
 void AppWindow::DoUndo() {
     CommitTextEditor();
+    CommitPendingShape();
     CommitFloatingSelection();
     if (m_history.Undo(m_canvas)) {
         MarkModified(!m_history.IsAtSavedState());
@@ -504,6 +778,7 @@ void AppWindow::DoUndo() {
 
 void AppWindow::DoRedo() {
     CommitTextEditor();
+    CommitPendingShape();
     CommitFloatingSelection();
     if (m_history.Redo(m_canvas)) {
         MarkModified(!m_history.IsAtSavedState());
@@ -662,6 +937,7 @@ void AppWindow::CropToSelection() {
 
 void AppWindow::SelectAll() {
     CommitTextEditor();
+    CommitPendingShape();
     CommitFloatingSelection();
     m_tools.activeTool = ToolType::Select;
     m_tools.selection.active = true;
@@ -691,24 +967,13 @@ void AppWindow::CopySelectionOrCanvas(bool cut) {
     }
 }
 
-void AppWindow::PasteFromClipboard() {
-    if (m_tools.textEditor.active) {
-        std::wstring txt;
-        if (ImageIO::PasteTextFromClipboard(m_hWnd, txt)) {
-            m_tools.textEditor.text.insert(m_tools.textEditor.caretPos, txt);
-            m_tools.textEditor.caretPos += txt.size();
-            Invalidate();
-        }
-        return;
-    }
-
-    uint32_t pw = 0, ph = 0;
-    std::vector<uint32_t> pix;
-    if (!ImageIO::PastePixelsFromClipboard(m_hWnd, pw, ph, pix)) return;
-
+void AppWindow::PlaceFloatingImage(uint32_t pw, uint32_t ph, std::vector<uint32_t>&& pix) {
+    if (pw == 0 || ph == 0 || pix.empty()) return;
+    CommitTextEditor();
+    CommitPendingShape();
     CommitFloatingSelection();
 
-    // Expand canvas if pasted image exceeds canvas size
+    // Expand canvas if inserted/pasted image exceeds canvas size
     if (pw > m_canvas.GetWidth() || ph > m_canvas.GetHeight()) {
         uint32_t bw = m_canvas.GetWidth(), bh = m_canvas.GetHeight();
         std::vector<uint32_t> before = m_canvas.GetPixels();
@@ -740,6 +1005,24 @@ void AppWindow::PasteFromClipboard() {
     Invalidate();
 }
 
+void AppWindow::PasteFromClipboard() {
+    if (m_tools.textEditor.active) {
+        std::wstring txt;
+        if (ImageIO::PasteTextFromClipboard(m_hWnd, txt)) {
+            m_tools.textEditor.text.insert(m_tools.textEditor.caretPos, txt);
+            m_tools.textEditor.caretPos += txt.size();
+            AutoGrowTextEditor();
+            Invalidate();
+        }
+        return;
+    }
+
+    uint32_t pw = 0, ph = 0;
+    std::vector<uint32_t> pix;
+    if (!ImageIO::PastePixelsFromClipboard(m_hWnd, pw, ph, pix)) return;
+    PlaceFloatingImage(pw, ph, std::move(pix));
+}
+
 void AppWindow::AutoGrowTextEditor() {
     auto& ed = m_tools.textEditor;
     if (!ed.active) return;
@@ -748,8 +1031,10 @@ void AppWindow::AutoGrowTextEditor() {
 }
 
 void AppWindow::SelectTool(ToolType next) {
+    m_state.fontDropdownOpen = false;
     if (m_tools.activeTool == ToolType::Text && next != ToolType::Text) CommitTextEditor();
     if (m_tools.activeTool == ToolType::Select && next != ToolType::Select) CommitFloatingSelection();
+    if (m_tools.shapePreview.active && next != m_tools.activeTool) CommitPendingShape();
     if (next != ToolType::Eyedropper) m_tools.previousTool = next;
     m_tools.activeTool = next;
     Invalidate();
@@ -765,6 +1050,7 @@ void AppWindow::AdjustActiveToolSize(int delta) {
         m_tools.eraserSize = std::clamp(m_tools.eraserSize + static_cast<float>(delta), 1.0f, 160.0f);
     } else if (IsShapeTool(at)) {
         m_tools.shapeStrokeWidth = std::clamp(m_tools.shapeStrokeWidth + static_cast<float>(delta), 1.0f, 32.0f);
+        SyncPendingShapeStyle();
     } else if (at == ToolType::Text) {
         m_tools.textEditor.fontSize = std::clamp(m_tools.textEditor.fontSize + static_cast<float>(delta * 2), 8.0f, 200.0f);
         AutoGrowTextEditor();
@@ -777,6 +1063,37 @@ void AppWindow::ToggleRulers() {
     m_renderer.SetRulersVisible(m_state.showRulers);
     m_settings.showRulers = m_state.showRulers;
     m_settings.Save();
+    ClampPan();
+    Invalidate();
+}
+
+void AppWindow::ToggleFullScreen() {
+    m_state.fontDropdownOpen = false;
+    m_state.fullScreen = !m_state.fullScreen;
+    m_renderer.SetFullScreen(m_state.fullScreen);
+
+    if (m_state.fullScreen) {
+        m_prevPlacement.length = sizeof(WINDOWPLACEMENT);
+        GetWindowPlacement(m_hWnd, &m_prevPlacement);
+        m_prevStyle = GetWindowLongPtrW(m_hWnd, GWL_STYLE);
+        m_prevExStyle = GetWindowLongPtrW(m_hWnd, GWL_EXSTYLE);
+
+        MONITORINFO mi = { sizeof(mi) };
+        if (GetMonitorInfoW(MonitorFromWindow(m_hWnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+            SetWindowLongPtrW(m_hWnd, GWL_STYLE, m_prevStyle & ~WS_OVERLAPPEDWINDOW);
+            SetWindowPos(m_hWnd, HWND_TOP,
+                         mi.rcMonitor.left, mi.rcMonitor.top,
+                         mi.rcMonitor.right - mi.rcMonitor.left,
+                         mi.rcMonitor.bottom - mi.rcMonitor.top,
+                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        }
+    } else {
+        SetWindowLongPtrW(m_hWnd, GWL_STYLE, m_prevStyle);
+        SetWindowLongPtrW(m_hWnd, GWL_EXSTYLE, m_prevExStyle);
+        SetWindowPlacement(m_hWnd, &m_prevPlacement);
+        SetWindowPos(m_hWnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    }
     ClampPan();
     Invalidate();
 }
@@ -799,6 +1116,7 @@ void AppWindow::CommitTextEditor() {
 
 void AppWindow::PushFullAndTransform(const std::function<void()>& fn) {
     CommitTextEditor();
+    CommitPendingShape();
     CommitFloatingSelection();
     uint32_t bw = m_canvas.GetWidth(), bh = m_canvas.GetHeight();
     std::vector<uint32_t> before = m_canvas.GetPixels();
@@ -809,6 +1127,38 @@ void AppWindow::PushFullAndTransform(const std::function<void()>& fn) {
     Invalidate();
 }
 
+void AppWindow::ApplyFilterToSelectionOrCanvas(const std::function<void(std::vector<uint32_t>&, int, int)>& selFn,
+                                               const std::function<void()>& canvasFn) {
+    CommitTextEditor();
+    CommitPendingShape();
+    auto& sel = m_tools.selection;
+    if (sel.active && sel.w > 0 && sel.h > 0) {
+        LiftFloatingSelectionIfNeeded();
+        selFn(sel.pixels, sel.w, sel.h);
+        sel.BumpRevision();
+        MarkModified(true);
+        Invalidate();
+    } else {
+        PushFullAndTransform(canvasFn);
+    }
+}
+
+void AppWindow::TrimTransparentBorders() {
+    CommitTextEditor();
+    CommitPendingShape();
+    CommitFloatingSelection();
+    uint32_t bw = m_canvas.GetWidth(), bh = m_canvas.GetHeight();
+    std::vector<uint32_t> before = m_canvas.GetPixels();
+    if (m_canvas.TrimTransparent()) {
+        std::vector<uint32_t> after = m_canvas.GetPixels();
+        m_history.PushFull(bw, bh, std::move(before), m_canvas.GetWidth(), m_canvas.GetHeight(), std::move(after));
+        ResetViewFit();
+        MarkModified(true);
+    } else {
+        MessageBoxW(m_hWnd, L"No transparent outer borders to trim.", L"LightPaint", MB_OK | MB_ICONINFORMATION);
+    }
+}
+
 void AppWindow::ClearCanvas(uint32_t fillBgra) {
     PushFullAndTransform([&]() {
         m_canvas.ClearRegion(m_canvas.FullRect(), fillBgra);
@@ -816,26 +1166,35 @@ void AppWindow::ClearCanvas(uint32_t fillBgra) {
 }
 
 void AppWindow::OpenColorPicker() {
+    m_state.fontDropdownOpen = false;
     uint32_t col = (m_tools.editingColorSlot == 0) ? m_tools.primaryColor : m_tools.secondaryColor;
     m_state.colorPicker.hsva = ColorConv::BgraToHsva(col);
     m_state.colorPicker.hexBuffer = ColorConv::BgraToHex(col, true);
     m_state.colorPicker.editingHex = false;
+    m_state.colorPicker.activeRgbaField = 0;
+    m_state.colorPicker.selectAll = false;
+    m_state.colorPicker.rgbaBuffer.clear();
     m_state.activeModal = ActiveModal::ColorPicker;
     Invalidate();
 }
 
 void AppWindow::OpenNewModal() {
+    m_state.fontDropdownOpen = false;
     if (!ConfirmDiscardIfModified()) return;
     m_state.newModal.width = m_settings.defaultCanvasWidth;
     m_state.newModal.height = m_settings.defaultCanvasHeight;
     m_state.newModal.transparentBg = m_settings.defaultTransparentBg;
-    m_state.newModal.activeField = 0;
+    m_state.newModal.activeField = 1;
+    m_state.newModal.editBuffer = std::to_wstring(m_state.newModal.width);
+    m_state.newModal.selectAll = true;
     m_state.activeModal = ActiveModal::NewCanvas;
     Invalidate();
 }
 
 void AppWindow::OpenResizeModal() {
+    m_state.fontDropdownOpen = false;
     CommitTextEditor();
+    CommitPendingShape();
     CommitFloatingSelection();
     auto& rm = m_state.resizeModal;
     rm.origW = rm.width = m_canvas.GetWidth();
@@ -859,30 +1218,70 @@ void AppWindow::OpenResizeModal() {
 }
 
 void AppWindow::OpenPrintModal() {
+    m_state.fontDropdownOpen = false;
     CommitTextEditor();
+    CommitPendingShape();
     CommitFloatingSelection();
     m_state.printSettings.RefreshPrinters();
     m_state.printSettings.openDropdown = PrintDropdownState::None;
+    m_state.printSettings.printerScroll = 0;
     m_state.activeModal = ActiveModal::Print;
     Invalidate();
 }
 
 void AppWindow::OpenRecentModal() {
+    m_state.fontDropdownOpen = false;
     m_state.recentFiles = m_settings.recentFiles;
     m_state.activeModal = ActiveModal::Recent;
     Invalidate();
 }
 
+void AppWindow::OpenAdjustBCModal() {
+    m_state.fontDropdownOpen = false;
+    CommitTextEditor();
+    CommitPendingShape();
+    m_state.bcBrightness = 0;
+    m_state.bcContrast = 0;
+    m_state.bcDraggingBri = false;
+    m_state.bcDraggingCon = false;
+    if (m_tools.selection.active && m_tools.selection.w > 0 && m_tools.selection.h > 0) {
+        LiftFloatingSelectionIfNeeded();
+        m_bcOnSelection = true;
+        m_bcBackupPixels = m_tools.selection.pixels;
+    } else {
+        m_bcOnSelection = false;
+        m_bcBackupPixels = m_canvas.GetPixels();
+    }
+    m_state.activeModal = ActiveModal::AdjustBC;
+    Invalidate();
+}
+
 void AppWindow::OpenHelpModal() {
+    m_state.fontDropdownOpen = false;
     m_state.activeModal = ActiveModal::Help;
     Invalidate();
 }
 
 void AppWindow::CloseModal() {
+    if (m_heldSpinId != UiHitId::None) {
+        KillTimer(m_hWnd, kTimerSpinRepeat);
+        m_heldSpinId = UiHitId::None;
+    }
+    if (m_state.activeModal == ActiveModal::AdjustBC && !m_bcBackupPixels.empty()) {
+        if (m_bcOnSelection && m_tools.selection.active) {
+            m_tools.selection.pixels = std::move(m_bcBackupPixels);
+            m_tools.selection.BumpRevision();
+        } else {
+            m_canvas.SetPixels(m_canvas.GetWidth(), m_canvas.GetHeight(), m_bcBackupPixels);
+        }
+        m_bcBackupPixels.clear();
+    }
     m_state.activeModal = ActiveModal::None;
     m_state.colorPicker.draggingPart = 0;
     m_state.exportModal.draggingQuality = false;
     m_state.exportModal.dropdownOpen = false;
+    m_state.bcDraggingBri = false;
+    m_state.bcDraggingCon = false;
     m_state.printSettings.openDropdown = PrintDropdownState::None;
     Invalidate();
 }
@@ -907,6 +1306,9 @@ void AppWindow::UpdateColorPickerFromPoint(POINT pt, int part) {
         }
     }
     cp.editingHex = false;
+    cp.activeRgbaField = 0;
+    cp.rgbaBuffer.clear();
+    cp.selectAll = false;
     cp.hexBuffer = ColorConv::BgraToHex(ColorConv::HsvaToBgra(cp.hsva), true);
     Invalidate();
 }
@@ -928,6 +1330,7 @@ void AppWindow::UpdateContextSlider(POINT pt, int idx) {
         m_tools.fillTolerance = static_cast<int>(t * 100.0f + 0.5f);
     } else if (IsShapeTool(at)) {
         m_tools.shapeStrokeWidth = 1.0f + t * 31.0f;
+        SyncPendingShapeStyle();
     }
     Invalidate();
 }
@@ -950,6 +1353,87 @@ void AppWindow::UpdateExportQualitySlider(POINT pt) {
     m_state.exportModal.quality = std::clamp(static_cast<int>(1 + t * 99.0f + 0.5f), 1, 100);
     UpdateExportEstimate();
     Invalidate();
+}
+
+void AppWindow::UpdateAdjustBCPreview() {
+    if (m_bcBackupPixels.empty()) return;
+    std::vector<uint32_t> tmp = m_bcBackupPixels;
+    if (m_state.bcBrightness != 0 || m_state.bcContrast != 0) {
+        Canvas::BrightnessContrastBuffer(tmp, m_state.bcBrightness, m_state.bcContrast);
+    }
+    if (m_bcOnSelection && m_tools.selection.active) {
+        m_tools.selection.pixels = std::move(tmp);
+        m_tools.selection.BumpRevision();
+    } else {
+        m_canvas.SetPixels(m_canvas.GetWidth(), m_canvas.GetHeight(), tmp);
+    }
+    Invalidate();
+}
+
+void AppWindow::UpdateAdjustBCSlider(POINT pt, bool isContrast) {
+    D2D1_RECT_F r = m_renderer.GetHitRect(isContrast ? UiHitId::BcConSlider : UiHitId::BcBriSlider);
+    if (r.right <= r.left) return;
+    float t = std::clamp((pt.x - r.left) / (r.right - r.left), 0.0f, 1.0f);
+    int v = std::clamp(static_cast<int>(std::lround(-100.0f + t * 200.0f)), -100, 100);
+    if (isContrast) m_state.bcContrast = v;
+    else m_state.bcBrightness = v;
+    UpdateAdjustBCPreview();
+}
+
+bool AppWindow::TriggerRepeatableButton(UiHitId id) {
+    int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
+    switch (id) {
+        case UiHitId::ResizeWUp:   StepResizeField(m_state.resizeModal, 1,  step); break;
+        case UiHitId::ResizeWDown: StepResizeField(m_state.resizeModal, 1, -step); break;
+        case UiHitId::ResizeHUp:   StepResizeField(m_state.resizeModal, 2,  step); break;
+        case UiHitId::ResizeHDown: StepResizeField(m_state.resizeModal, 2, -step); break;
+        case UiHitId::NewWUp:      StepNewField(m_state.newModal, 1,  step); break;
+        case UiHitId::NewWDown:    StepNewField(m_state.newModal, 1, -step); break;
+        case UiHitId::NewHUp:      StepNewField(m_state.newModal, 2,  step); break;
+        case UiHitId::NewHDown:    StepNewField(m_state.newModal, 2, -step); break;
+        case UiHitId::CtxSizeMinus:
+            m_tools.textEditor.fontSize = std::max(8.0f, m_tools.textEditor.fontSize - 2.0f);
+            AutoGrowTextEditor();
+            break;
+        case UiHitId::CtxSizePlus:
+            m_tools.textEditor.fontSize = std::min(200.0f, m_tools.textEditor.fontSize + 2.0f);
+            AutoGrowTextEditor();
+            break;
+        case UiHitId::ExpQualMinus:
+            m_state.exportModal.quality = std::max(1, m_state.exportModal.quality - 5);
+            UpdateExportEstimate();
+            break;
+        case UiHitId::ExpQualPlus:
+            m_state.exportModal.quality = std::min(100, m_state.exportModal.quality + 5);
+            UpdateExportEstimate();
+            break;
+        case UiHitId::PrtCopiesMinus:
+            m_state.printSettings.copies = std::max(1, m_state.printSettings.copies - 1);
+            break;
+        case UiHitId::PrtCopiesPlus:
+            m_state.printSettings.copies = std::min(99, m_state.printSettings.copies + 1);
+            break;
+        case UiHitId::BcBriMinus:
+            m_state.bcBrightness = std::max(-100, m_state.bcBrightness - (step > 1 ? 10 : 5));
+            UpdateAdjustBCPreview();
+            return true;
+        case UiHitId::BcBriPlus:
+            m_state.bcBrightness = std::min(100, m_state.bcBrightness + (step > 1 ? 10 : 5));
+            UpdateAdjustBCPreview();
+            return true;
+        case UiHitId::BcConMinus:
+            m_state.bcContrast = std::max(-100, m_state.bcContrast - (step > 1 ? 10 : 5));
+            UpdateAdjustBCPreview();
+            return true;
+        case UiHitId::BcConPlus:
+            m_state.bcContrast = std::min(100, m_state.bcContrast + (step > 1 ? 10 : 5));
+            UpdateAdjustBCPreview();
+            return true;
+        default:
+            return false;
+    }
+    Invalidate();
+    return true;
 }
 
 void AppWindow::ClampPan() {
@@ -993,8 +1477,16 @@ bool AppWindow::HandleSetCursor() {
         return IDC_SIZEWE;
     };
 
-    if (m_isPanning || m_spaceHeld || m_draggingSelMove || m_textDraggingMove) {
+    if (m_isPanning || m_spaceHeld || m_draggingSelMove || m_textDraggingMove || m_shapeDragHandle == 8) {
         SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+        return true;
+    }
+    if (m_shapeDragHandle >= 0 && m_shapeDragHandle <= 7) {
+        SetCursor(LoadCursorW(nullptr, handleCursor(m_shapeDragHandle)));
+        return true;
+    }
+    if (m_shapeDragHandle >= 10) {
+        SetCursor(LoadCursorW(nullptr, IDC_CROSS));
         return true;
     }
     if (m_canvasResizeHandle >= 0) {
@@ -1019,6 +1511,17 @@ bool AppWindow::HandleSetCursor() {
         SetCursor(LoadCursorW(nullptr, handleCursor(hit.itemIndex)));
         return true;
     }
+    if (hit.id == UiHitId::ShapeHandle) {
+        if (hit.itemIndex == 8) {
+            bool curveBending = (m_tools.shapePreview.tool == ToolType::Curve && m_tools.shapePreview.curveStage < 3);
+            SetCursor(LoadCursorW(nullptr, curveBending ? IDC_CROSS : IDC_SIZEALL));
+        } else if (hit.itemIndex >= 0 && hit.itemIndex <= 7) {
+            SetCursor(LoadCursorW(nullptr, handleCursor(hit.itemIndex)));
+        } else {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        }
+        return true;
+    }
     if (hit.id == UiHitId::TextBoxMove) {
         SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
         return true;
@@ -1027,13 +1530,16 @@ bool AppWindow::HandleSetCursor() {
         SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
         return true;
     }
-    if (hit.id == UiHitId::PickerHexBox || hit.id == UiHitId::NewWBox || hit.id == UiHitId::NewHBox ||
+    if (hit.id == UiHitId::PickerHexBox || hit.id == UiHitId::PickerRBox || hit.id == UiHitId::PickerGBox ||
+        hit.id == UiHitId::PickerBBox || hit.id == UiHitId::PickerABox ||
+        hit.id == UiHitId::NewWBox || hit.id == UiHitId::NewHBox ||
         hit.id == UiHitId::ResizeWBox || hit.id == UiHitId::ResizeHBox) {
         SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
         return true;
     }
     if (hit.id == UiHitId::PickerCard || hit.id == UiHitId::NewCard || hit.id == UiHitId::ResizeCard ||
-        hit.id == UiHitId::ExpCard || hit.id == UiHitId::PrtCard || hit.id == UiHitId::RecCard || hit.id == UiHitId::HelpCard) {
+        hit.id == UiHitId::ExpCard || hit.id == UiHitId::PrtCard || hit.id == UiHitId::RecCard ||
+        hit.id == UiHitId::BcCard || hit.id == UiHitId::HelpCard || hit.id == UiHitId::FontDropList) {
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         return true;
     }
@@ -1087,6 +1593,12 @@ void AppWindow::ShowSelectionContextMenu(POINT clientPt) {
     AppendMenuW(hMenu, MF_STRING, IDM_SEL_ROT90,      L"Rotate Selection 90° CW");
     AppendMenuW(hMenu, MF_STRING, IDM_SEL_ROT270,     L"Rotate Selection 90° CCW");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMenu, MF_STRING, IDM_IMG_BC,         L"&Brightness / Contrast...\tCtrl+B");
+    AppendMenuW(hMenu, MF_STRING, IDM_IMG_GRAYSCALE,  L"Convert Selection to &Grayscale");
+    AppendMenuW(hMenu, MF_STRING, IDM_IMG_INVERT,     L"&Invert Selection Colors\tCtrl+I");
+    AppendMenuW(hMenu, MF_STRING, IDM_IMG_PIXELATE,   L"Pi&xelate / Censor Selection");
+    AppendMenuW(hMenu, MF_STRING, IDM_IMG_BLUR,       L"Soft &Blur Selection");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, IDM_EDIT_SELECTALL, L"Select &All\tCtrl+A");
 
     POINT screenPt = clientPt;
@@ -1097,21 +1609,26 @@ void AppWindow::ShowSelectionContextMenu(POINT clientPt) {
 }
 
 void AppWindow::ShowMenuPopup(UiHitId menuId, const D2D1_RECT_F& btnRect) {
+    m_state.fontDropdownOpen = false;
     HMENU hMenu = CreatePopupMenu();
     if (!hMenu) return;
 
     if (menuId == UiHitId::MenuFile) {
-        AppendMenuW(hMenu, MF_STRING, IDM_FILE_NEW,      L"&New Canvas...\tCtrl+N");
-        AppendMenuW(hMenu, MF_STRING, IDM_FILE_NEW_CLIP, L"New from Clip&board\tCtrl+Shift+V");
-        AppendMenuW(hMenu, MF_STRING, IDM_FILE_OPEN,     L"&Open...\tCtrl+O");
-        AppendMenuW(hMenu, MF_STRING, IDM_FILE_RECENT,   L"&Recent Files...\tCtrl+R");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_NEW,       L"&New Canvas...\tCtrl+N");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_NEW_CLIP,  L"New from Clip&board\tCtrl+Shift+V");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_CAPTURE,   L"Capture &Screen\tF12");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hMenu, MF_STRING, IDM_FILE_SAVE,     L"&Save\tCtrl+S");
-        AppendMenuW(hMenu, MF_STRING, IDM_FILE_SAVEAS,   L"Save &As / Export...\tCtrl+Shift+S");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_OPEN,      L"&Open...\tCtrl+O");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_INSERT,    L"&Insert Image onto Canvas...\tCtrl+Shift+O");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_RECENT,    L"&Recent Files...\tCtrl+R");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hMenu, MF_STRING, IDM_FILE_PRINT,    L"&Print...\tCtrl+P");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_SAVE,      L"&Save\tCtrl+S");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_SAVEAS,    L"Save &As / Export...\tCtrl+Shift+S");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_WALLPAPER, L"Set as Desktop &Wallpaper");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hMenu, MF_STRING, IDM_FILE_EXIT,     L"E&xit\tAlt+F4");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_PRINT,     L"&Print...\tCtrl+P");
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_EXIT,      L"E&xit\tAlt+F4");
     } else if (menuId == UiHitId::MenuEdit) {
         AppendMenuW(hMenu, MF_STRING | (m_history.CanUndo() ? 0 : MF_GRAYED), IDM_EDIT_UNDO, L"&Undo\tCtrl+Z");
         AppendMenuW(hMenu, MF_STRING | (m_history.CanRedo() ? 0 : MF_GRAYED), IDM_EDIT_REDO, L"&Redo\tCtrl+Y");
@@ -1125,11 +1642,12 @@ void AppWindow::ShowMenuPopup(UiHitId menuId, const D2D1_RECT_F& btnRect) {
     } else if (menuId == UiHitId::MenuView) {
         AppendMenuW(hMenu, MF_STRING, IDM_VIEW_ZOOMIN,  L"Zoom &In\tCtrl++");
         AppendMenuW(hMenu, MF_STRING, IDM_VIEW_ZOOMOUT, L"Zoom &Out\tCtrl+-");
-        AppendMenuW(hMenu, MF_STRING, IDM_VIEW_ZOOM100, L"&100% Actual Size");
-        AppendMenuW(hMenu, MF_STRING, IDM_VIEW_ZOOMFIT, L"&Fit to Window");
+        AppendMenuW(hMenu, MF_STRING, IDM_VIEW_ZOOM100, L"&100% Actual Size\tCtrl+1");
+        AppendMenuW(hMenu, MF_STRING, IDM_VIEW_ZOOMFIT, L"&Fit to Window\tCtrl+0");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING | (m_state.showGrid ? MF_CHECKED : 0), IDM_VIEW_GRID, L"Pixel &Grid\tCtrl+G");
         AppendMenuW(hMenu, MF_STRING | (m_state.showRulers ? MF_CHECKED : 0), IDM_VIEW_RULERS, L"&Rulers\tCtrl+Shift+R");
+        AppendMenuW(hMenu, MF_STRING | (m_state.fullScreen ? MF_CHECKED : 0), IDM_VIEW_FULLSCREEN, L"F&ull Screen\tF11");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING | (m_state.themeMode == ThemeMode::System ? MF_CHECKED : 0), IDM_VIEW_THEME_AUTO, L"Theme: Follow System");
         AppendMenuW(hMenu, MF_STRING | (m_state.themeMode == ThemeMode::Light  ? MF_CHECKED : 0), IDM_VIEW_THEME_LIGHT, L"Theme: Light");
@@ -1137,6 +1655,7 @@ void AppWindow::ShowMenuPopup(UiHitId menuId, const D2D1_RECT_F& btnRect) {
     } else if (menuId == UiHitId::MenuImage) {
         AppendMenuW(hMenu, MF_STRING, IDM_IMG_RESIZE, L"&Resize Image / Canvas...\tCtrl+E");
         AppendMenuW(hMenu, MF_STRING | (m_tools.selection.active ? 0 : MF_GRAYED), IDM_IMG_CROP, L"&Crop to Selection");
+        AppendMenuW(hMenu, MF_STRING, IDM_IMG_TRIM,   L"&Trim Transparent Borders\tCtrl+Shift+T");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING, IDM_IMG_ROT90,  L"Rotate 90° Clockwise");
         AppendMenuW(hMenu, MF_STRING, IDM_IMG_ROT270, L"Rotate 90° Counter-Clockwise");
@@ -1145,7 +1664,12 @@ void AppWindow::ShowMenuPopup(UiHitId menuId, const D2D1_RECT_F& btnRect) {
         AppendMenuW(hMenu, MF_STRING, IDM_IMG_FLIPH,  L"Flip &Horizontal");
         AppendMenuW(hMenu, MF_STRING, IDM_IMG_FLIPV,  L"Flip &Vertical");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hMenu, MF_STRING, IDM_IMG_INVERT, L"&Invert Colors");
+        AppendMenuW(hMenu, MF_STRING, IDM_IMG_BC,        L"&Brightness / Contrast...\tCtrl+B");
+        AppendMenuW(hMenu, MF_STRING, IDM_IMG_GRAYSCALE, L"Convert to &Grayscale");
+        AppendMenuW(hMenu, MF_STRING, IDM_IMG_INVERT,    L"&Invert Colors\tCtrl+I");
+        AppendMenuW(hMenu, MF_STRING, IDM_IMG_PIXELATE,  L"&Pixelate / Censor");
+        AppendMenuW(hMenu, MF_STRING, IDM_IMG_BLUR,      L"Soft &Blur");
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING, IDM_IMG_CLEAR_TRANS, L"Clear to &Transparent");
         AppendMenuW(hMenu, MF_STRING, IDM_IMG_CLEAR_WHITE, L"Clear to &White");
     } else if (menuId == UiHitId::MenuHelp) {
@@ -1169,14 +1693,17 @@ void AppWindow::HandleMenuCommand(UINT cmdId) {
     POINT vpCenter = { static_cast<LONG>((vp.left + vp.right) * 0.5f), static_cast<LONG>((vp.top + vp.bottom) * 0.5f) };
 
     switch (cmdId) {
-        case IDM_FILE_NEW:      OpenNewModal(); break;
-        case IDM_FILE_NEW_CLIP: NewFromClipboard(); break;
-        case IDM_FILE_OPEN:     OpenFileDialog(); break;
-        case IDM_FILE_RECENT: OpenRecentModal(); break;
-        case IDM_FILE_SAVE:   SaveDocument(false); break;
-        case IDM_FILE_SAVEAS: OpenExportModal(); break;
-        case IDM_FILE_PRINT:  OpenPrintModal(); break;
-        case IDM_FILE_EXIT:   PostMessageW(m_hWnd, WM_CLOSE, 0, 0); break;
+        case IDM_FILE_NEW:       OpenNewModal(); break;
+        case IDM_FILE_NEW_CLIP:  NewFromClipboard(); break;
+        case IDM_FILE_CAPTURE:   CaptureScreen(); break;
+        case IDM_FILE_OPEN:      OpenFileDialog(); break;
+        case IDM_FILE_INSERT:    InsertImageDialog(); break;
+        case IDM_FILE_RECENT:    OpenRecentModal(); break;
+        case IDM_FILE_SAVE:      SaveDocument(false); break;
+        case IDM_FILE_SAVEAS:    OpenExportModal(); break;
+        case IDM_FILE_WALLPAPER: SetAsDesktopWallpaper(); break;
+        case IDM_FILE_PRINT:     OpenPrintModal(); break;
+        case IDM_FILE_EXIT:      PostMessageW(m_hWnd, WM_CLOSE, 0, 0); break;
 
         case IDM_EDIT_UNDO:      DoUndo(); break;
         case IDM_EDIT_REDO:      DoRedo(); break;
@@ -1186,29 +1713,56 @@ void AppWindow::HandleMenuCommand(UINT cmdId) {
         case IDM_EDIT_SELECTALL: SelectAll(); break;
         case IDM_EDIT_DELETE:    DeleteSelection(); break;
 
-        case IDM_VIEW_ZOOMIN:  SetZoomCentered(m_state.zoom * 1.25f, vpCenter); break;
-        case IDM_VIEW_ZOOMOUT: SetZoomCentered(m_state.zoom / 1.25f, vpCenter); break;
-        case IDM_VIEW_ZOOM100: SetZoomCentered(1.0f, vpCenter); m_state.panX = 0; m_state.panY = 0; Invalidate(); break;
-        case IDM_VIEW_ZOOMFIT: ResetViewFit(); break;
+        case IDM_VIEW_ZOOMIN:     SetZoomCentered(m_state.zoom * 1.25f, vpCenter); break;
+        case IDM_VIEW_ZOOMOUT:    SetZoomCentered(m_state.zoom / 1.25f, vpCenter); break;
+        case IDM_VIEW_ZOOM100:    SetZoomCentered(1.0f, vpCenter); m_state.panX = 0; m_state.panY = 0; Invalidate(); break;
+        case IDM_VIEW_ZOOMFIT:    ResetViewFit(); break;
         case IDM_VIEW_GRID:
             m_state.showGrid = !m_state.showGrid;
             m_settings.showGrid = m_state.showGrid;
             m_settings.Save();
             Invalidate();
             break;
-        case IDM_VIEW_RULERS: ToggleRulers(); break;
+        case IDM_VIEW_RULERS:     ToggleRulers(); break;
+        case IDM_VIEW_FULLSCREEN: ToggleFullScreen(); break;
         case IDM_VIEW_THEME_AUTO:  m_state.themeMode = ThemeMode::System; m_settings.themeMode = ThemeMode::System; m_settings.Save(); ApplyTheme(); break;
         case IDM_VIEW_THEME_LIGHT: m_state.themeMode = ThemeMode::Light;  m_settings.themeMode = ThemeMode::Light;  m_settings.Save(); ApplyTheme(); break;
         case IDM_VIEW_THEME_DARK:  m_state.themeMode = ThemeMode::Dark;   m_settings.themeMode = ThemeMode::Dark;   m_settings.Save(); ApplyTheme(); break;
 
         case IDM_IMG_RESIZE:      OpenResizeModal(); break;
         case IDM_IMG_CROP:        CropToSelection(); break;
+        case IDM_IMG_TRIM:        TrimTransparentBorders(); break;
         case IDM_IMG_ROT90:       PushFullAndTransform([&]() { m_canvas.Rotate90CW(); }); ResetViewFit(); break;
         case IDM_IMG_ROT270:      PushFullAndTransform([&]() { m_canvas.Rotate90CCW(); }); ResetViewFit(); break;
         case IDM_IMG_ROT180:      PushFullAndTransform([&]() { m_canvas.Rotate180(); }); break;
         case IDM_IMG_FLIPH:       PushFullAndTransform([&]() { m_canvas.FlipHorizontal(); }); break;
         case IDM_IMG_FLIPV:       PushFullAndTransform([&]() { m_canvas.FlipVertical(); }); break;
-        case IDM_IMG_INVERT:      PushFullAndTransform([&]() { m_canvas.InvertColors(); }); break;
+        case IDM_IMG_BC:          OpenAdjustBCModal(); break;
+        case IDM_IMG_GRAYSCALE:
+            ApplyFilterToSelectionOrCanvas(
+                [](std::vector<uint32_t>& buf, int, int) { Canvas::GrayscaleBuffer(buf); },
+                [&]() { m_canvas.ConvertToGrayscale(); });
+            break;
+        case IDM_IMG_INVERT:
+            ApplyFilterToSelectionOrCanvas(
+                [](std::vector<uint32_t>& buf, int, int) {
+                    for (uint32_t& c : buf) {
+                        uint8_t a = Pixel::A(c);
+                        if (a > 0) c = Pixel::MakeBgra(255 - Pixel::R(c), 255 - Pixel::G(c), 255 - Pixel::B(c), a);
+                    }
+                },
+                [&]() { m_canvas.InvertColors(); });
+            break;
+        case IDM_IMG_PIXELATE:
+            ApplyFilterToSelectionOrCanvas(
+                [](std::vector<uint32_t>& buf, int w, int h) { Canvas::PixelateBuffer(buf, w, h, 10); },
+                [&]() { m_canvas.PixelateRect(m_canvas.FullRect(), 10); });
+            break;
+        case IDM_IMG_BLUR:
+            ApplyFilterToSelectionOrCanvas(
+                [](std::vector<uint32_t>& buf, int w, int h) { Canvas::BlurBuffer(buf, w, h, 5); },
+                [&]() { m_canvas.BoxBlurRect(m_canvas.FullRect(), 5); });
+            break;
         case IDM_IMG_CLEAR_TRANS: ClearCanvas(0x00000000u); break;
         case IDM_IMG_CLEAR_WHITE: ClearCanvas(0xFFFFFFFFu); break;
 
@@ -1228,7 +1782,7 @@ void AppWindow::HandleMenuCommand(UINT cmdId) {
             break;
         case IDM_HELP_ABOUT:
             MessageBoxW(m_hWnd,
-                        L"LightPaint v1.1\n\nUltra-fast, portable, zero-dependency Windows Paint alternative.\n"
+                        L"LightPaint v1.2\n\nUltra-fast, portable, zero-dependency Windows Paint alternative.\n"
                         L"Built with C++20, Direct2D 1.1, DirectWrite, and WIC.\n\nMIT License",
                         L"About LightPaint", MB_OK | MB_ICONINFORMATION);
             break;
@@ -1265,8 +1819,10 @@ void AppWindow::HandleUiClick(const UiHitBox& hit, bool rightButton) {
                 m_settings.pencilAntiAlias = m_tools.pencilAntiAlias;
                 m_settings.Save();
             } else if (m_tools.activeTool == ToolType::Eraser) m_tools.eraserRound = (hit.itemIndex == 0);
-            else if (IsShapeTool(m_tools.activeTool)) m_tools.shapeStyle = static_cast<ShapeStyle>(hit.itemIndex);
-            else if (m_tools.activeTool == ToolType::Select) {
+            else if (IsShapeTool(m_tools.activeTool)) {
+                m_tools.shapeStyle = static_cast<ShapeStyle>(hit.itemIndex);
+                SyncPendingShapeStyle();
+            } else if (m_tools.activeTool == ToolType::Select) {
                 m_tools.transparentSelection = !m_tools.transparentSelection;
                 if (m_tools.selection.active) {
                     m_tools.selection.useTransparentKey = m_tools.transparentSelection;
@@ -1286,8 +1842,13 @@ void AppWindow::HandleUiClick(const UiHitBox& hit, bool rightButton) {
         case UiHitId::CtxToggle2:
             if (m_tools.activeTool == ToolType::Eraser)
                 m_tools.eraserMode = (hit.itemIndex == 0) ? EraserMode::Transparent : EraserMode::SecondaryColor;
-            else if (IsShapeTool(m_tools.activeTool)) m_tools.shapeAntiAlias = !m_tools.shapeAntiAlias;
-            else if (m_tools.activeTool == ToolType::Text) m_tools.textEditor.italic = !m_tools.textEditor.italic;
+            else if (m_tools.activeTool == ToolType::Select) {
+                m_tools.freeformSelect = (hit.itemIndex == 1);
+                m_tools.lassoPath.clear();
+            } else if (IsShapeTool(m_tools.activeTool)) {
+                m_tools.shapeAntiAlias = !m_tools.shapeAntiAlias;
+                SyncPendingShapeStyle();
+            } else if (m_tools.activeTool == ToolType::Text) m_tools.textEditor.italic = !m_tools.textEditor.italic;
             Invalidate();
             break;
         case UiHitId::CtxToggle3:
@@ -1315,23 +1876,30 @@ void AppWindow::HandleUiClick(const UiHitBox& hit, bool rightButton) {
             }
             break;
         case UiHitId::CtxFontCycle: {
-            const auto& fams = ToolState::GetFontFamilies();
-            HMENU hMenu = CreatePopupMenu();
-            for (size_t i = 0; i < fams.size(); ++i) {
-                UINT flags = MF_STRING | (fams[i] == m_tools.textEditor.fontFamily ? MF_CHECKED : 0);
-                AppendMenuW(hMenu, flags, 2000 + static_cast<UINT_PTR>(i), fams[i].c_str());
+            m_state.fontDropdownOpen = !m_state.fontDropdownOpen;
+            if (m_state.fontDropdownOpen) {
+                const auto& fams = ToolState::GetSystemFontFamilies(m_renderer.GetDWriteFactory());
+                int found = 0;
+                for (int i = 0; i < static_cast<int>(fams.size()); ++i) {
+                    if (_wcsicmp(fams[i].c_str(), m_tools.textEditor.fontFamily.c_str()) == 0) { found = i; break; }
+                }
+                m_state.fontDropdownScroll = std::clamp(found - 4, 0, std::max(0, static_cast<int>(fams.size()) - 10));
             }
-            POINT pt = { static_cast<LONG>(hit.rect.left), static_cast<LONG>(hit.rect.bottom) };
-            ClientToScreen(m_hWnd, &pt);
-            UINT cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, m_hWnd, nullptr);
-            DestroyMenu(hMenu);
-            if (cmd >= 2000 && (cmd - 2000) < fams.size()) {
-                m_tools.textEditor.fontFamily = fams[cmd - 2000];
-                AutoGrowTextEditor();
-                Invalidate();
-            }
+            Invalidate();
             break;
         }
+        case UiHitId::FontDropItem: {
+            const auto& fams = ToolState::GetSystemFontFamilies(m_renderer.GetDWriteFactory());
+            if (hit.itemIndex >= 0 && hit.itemIndex < static_cast<int>(fams.size())) {
+                m_tools.textEditor.fontFamily = fams[hit.itemIndex];
+                AutoGrowTextEditor();
+            }
+            m_state.fontDropdownOpen = false;
+            Invalidate();
+            break;
+        }
+        case UiHitId::FontDropList:
+            break;
         case UiHitId::CtxSizeMinus:
             m_tools.textEditor.fontSize = std::max(8.0f, m_tools.textEditor.fontSize - 2.0f);
             AutoGrowTextEditor();
@@ -1351,6 +1919,7 @@ void AppWindow::HandleUiClick(const UiHitBox& hit, bool rightButton) {
                 m_tools.selection.keyColor = m_tools.secondaryColor;
                 m_tools.selection.BumpRevision();
             }
+            SyncPendingShapeStyle();
             Invalidate();
             break;
         case UiHitId::PaletteSwatch:
@@ -1380,6 +1949,7 @@ void AppWindow::HandleUiClick(const UiHitBox& hit, bool rightButton) {
                     m_tools.primaryColor = c;
                     if (m_tools.textEditor.active) m_tools.textEditor.color = c;
                 }
+                SyncPendingShapeStyle();
                 Invalidate();
             }
             break;
@@ -1413,18 +1983,31 @@ void AppWindow::HandleModalClick(const UiHitBox& hit, POINT pt) {
     }
 
     if (m == ActiveModal::ColorPicker) {
+        auto& cp = m_state.colorPicker;
         if (hit.id == UiHitId::PickerClose) { CloseModal(); return; }
-        if (hit.id == UiHitId::PickerSv)    { m_state.colorPicker.draggingPart = 1; SetCapture(m_hWnd); UpdateColorPickerFromPoint(pt, 1); }
-        else if (hit.id == UiHitId::PickerHue)   { m_state.colorPicker.draggingPart = 2; SetCapture(m_hWnd); UpdateColorPickerFromPoint(pt, 2); }
-        else if (hit.id == UiHitId::PickerAlpha) { m_state.colorPicker.draggingPart = 3; SetCapture(m_hWnd); UpdateColorPickerFromPoint(pt, 3); }
+        if (hit.id == UiHitId::PickerSv)    { CommitPickerInputs(cp); cp.draggingPart = 1; SetCapture(m_hWnd); UpdateColorPickerFromPoint(pt, 1); }
+        else if (hit.id == UiHitId::PickerHue)   { CommitPickerInputs(cp); cp.draggingPart = 2; SetCapture(m_hWnd); UpdateColorPickerFromPoint(pt, 2); }
+        else if (hit.id == UiHitId::PickerAlpha) { CommitPickerInputs(cp); cp.draggingPart = 3; SetCapture(m_hWnd); UpdateColorPickerFromPoint(pt, 3); }
         else if (hit.id == UiHitId::PickerHexBox) {
-            m_state.colorPicker.editingHex = true;
-            m_state.colorPicker.hexBuffer = ColorConv::BgraToHex(ColorConv::HsvaToBgra(m_state.colorPicker.hsva), true);
+            CommitPickerInputs(cp);
+            cp.editingHex = true;
+            cp.hexBuffer = ColorConv::BgraToHex(ColorConv::HsvaToBgra(cp.hsva), true);
+            cp.selectAll = true;
+            Invalidate();
+        } else if (hit.id == UiHitId::PickerRBox || hit.id == UiHitId::PickerGBox ||
+                   hit.id == UiHitId::PickerBBox || hit.id == UiHitId::PickerABox) {
+            CommitPickerInputs(cp);
+            int f = (hit.id == UiHitId::PickerRBox) ? 1 : (hit.id == UiHitId::PickerGBox ? 2 : (hit.id == UiHitId::PickerBBox ? 3 : 4));
+            uint32_t cur = ColorConv::HsvaToBgra(cp.hsva);
+            cp.activeRgbaField = f;
+            cp.rgbaBuffer = std::to_wstring(GetPickerChannel(cur, f));
+            cp.selectAll = true;
             Invalidate();
         } else if (hit.id == UiHitId::PickerApply) {
-            uint32_t col = ColorConv::HsvaToBgra(m_state.colorPicker.hsva);
-            if (m_state.colorPicker.editingHex) ColorConv::HexToBgra(m_state.colorPicker.hexBuffer, col);
+            CommitPickerInputs(cp);
+            uint32_t col = ColorConv::HsvaToBgra(cp.hsva);
             m_tools.AddRecentColor(col);
+            SaveRecentColors();
             if (m_tools.editingColorSlot == 0) {
                 m_tools.primaryColor = col;
                 if (m_tools.textEditor.active) m_tools.textEditor.color = col;
@@ -1435,18 +2018,27 @@ void AppWindow::HandleModalClick(const UiHitBox& hit, POINT pt) {
                     m_tools.selection.BumpRevision();
                 }
             }
+            SyncPendingShapeStyle();
             CloseModal();
+        } else if (cp.editingHex || cp.activeRgbaField != 0) {
+            CommitPickerInputs(cp);
+            Invalidate();
         }
     } else if (m == ActiveModal::NewCanvas) {
         auto& nm = m_state.newModal;
         auto commitField = [&]() {
             if (nm.activeField == 1 && !nm.editBuffer.empty()) nm.width = std::clamp<uint32_t>(_wtoi(nm.editBuffer.c_str()), 1, 8192);
             if (nm.activeField == 2 && !nm.editBuffer.empty()) nm.height = std::clamp<uint32_t>(_wtoi(nm.editBuffer.c_str()), 1, 8192);
-            nm.activeField = 0; nm.editBuffer.clear();
+            nm.activeField = 0; nm.editBuffer.clear(); nm.selectAll = false;
         };
+        int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
         if (hit.id == UiHitId::NewClose) { CloseModal(); return; }
-        if (hit.id == UiHitId::NewWBox) { commitField(); nm.activeField = 1; nm.editBuffer = std::to_wstring(nm.width); Invalidate(); }
-        else if (hit.id == UiHitId::NewHBox) { commitField(); nm.activeField = 2; nm.editBuffer = std::to_wstring(nm.height); Invalidate(); }
+        if (hit.id == UiHitId::NewWBox) { commitField(); nm.activeField = 1; nm.editBuffer = std::to_wstring(nm.width); nm.selectAll = true; Invalidate(); }
+        else if (hit.id == UiHitId::NewHBox) { commitField(); nm.activeField = 2; nm.editBuffer = std::to_wstring(nm.height); nm.selectAll = true; Invalidate(); }
+        else if (hit.id == UiHitId::NewWUp)   { StepNewField(nm, 1,  step); Invalidate(); }
+        else if (hit.id == UiHitId::NewWDown) { StepNewField(nm, 1, -step); Invalidate(); }
+        else if (hit.id == UiHitId::NewHUp)   { StepNewField(nm, 2,  step); Invalidate(); }
+        else if (hit.id == UiHitId::NewHDown) { StepNewField(nm, 2, -step); Invalidate(); }
         else if (hit.id == UiHitId::NewPreset) {
             commitField();
             static const uint32_t kP[4][2] = { {800,600}, {1280,720}, {1920,1080}, {512,512} };
@@ -1619,10 +2211,68 @@ void AppWindow::HandleModalClick(const UiHitBox& hit, POINT pt) {
         Invalidate();
     } else if (m == ActiveModal::Recent) {
         if (hit.id == UiHitId::RecClose) { CloseModal(); return; }
+        if (hit.id == UiHitId::RecClear) {
+            m_settings.recentFiles.clear();
+            m_settings.Save();
+            m_state.recentFiles.clear();
+            Invalidate();
+            return;
+        }
+        if (hit.id == UiHitId::RecPrune) {
+            auto& rf = m_settings.recentFiles;
+            rf.erase(std::remove_if(rf.begin(), rf.end(), [](const std::wstring& p) { return !PathUtils::FileExists(p); }), rf.end());
+            m_settings.Save();
+            m_state.recentFiles = rf;
+            Invalidate();
+            return;
+        }
         if (hit.id == UiHitId::RecItem && hit.itemIndex >= 0 && hit.itemIndex < static_cast<int>(m_state.recentFiles.size())) {
             std::wstring p = m_state.recentFiles[hit.itemIndex];
+            if (!PathUtils::FileExists(p)) {
+                int r = MessageBoxW(m_hWnd, (L"File no longer exists:\n" + p + L"\n\nRemove it from Recent Files?").c_str(),
+                                    L"LightPaint", MB_YESNO | MB_ICONWARNING);
+                if (r == IDYES) {
+                    m_settings.recentFiles.erase(m_settings.recentFiles.begin() + hit.itemIndex);
+                    m_settings.Save();
+                    m_state.recentFiles = m_settings.recentFiles;
+                    Invalidate();
+                }
+                return;
+            }
             CloseModal();
             if (ConfirmDiscardIfModified()) LoadFile(p);
+        }
+    } else if (m == ActiveModal::AdjustBC) {
+        if (hit.id == UiHitId::BcClose) { CloseModal(); return; }
+        if (hit.id == UiHitId::BcBriSlider) {
+            m_state.bcDraggingBri = true;
+            SetCapture(m_hWnd);
+            UpdateAdjustBCSlider(pt, false);
+        } else if (hit.id == UiHitId::BcConSlider) {
+            m_state.bcDraggingCon = true;
+            SetCapture(m_hWnd);
+            UpdateAdjustBCSlider(pt, true);
+        } else if (hit.id == UiHitId::BcBriMinus || hit.id == UiHitId::BcBriPlus ||
+                   hit.id == UiHitId::BcConMinus || hit.id == UiHitId::BcConPlus) {
+            TriggerRepeatableButton(hit.id);
+        } else if (hit.id == UiHitId::BcReset) {
+            m_state.bcBrightness = 0;
+            m_state.bcContrast = 0;
+            UpdateAdjustBCPreview();
+        } else if (hit.id == UiHitId::BcApply) {
+            if (m_state.bcBrightness != 0 || m_state.bcContrast != 0) {
+                if (m_bcOnSelection && m_tools.selection.active) {
+                    m_bcBackupPixels.clear();
+                    MarkModified(true);
+                } else if (!m_bcBackupPixels.empty()) {
+                    uint32_t w = m_canvas.GetWidth(), h = m_canvas.GetHeight();
+                    std::vector<uint32_t> after = m_canvas.GetPixels();
+                    m_history.PushFull(w, h, std::move(m_bcBackupPixels), w, h, std::move(after));
+                    m_bcBackupPixels.clear();
+                    MarkModified(true);
+                }
+            }
+            CloseModal();
         }
     } else if (m == ActiveModal::Help) {
         if (hit.id == UiHitId::HelpClose) CloseModal();
@@ -1630,21 +2280,56 @@ void AppWindow::HandleModalClick(const UiHitBox& hit, POINT pt) {
 }
 
 void AppWindow::HandleModalChar(wchar_t ch) {
-    if (m_state.activeModal == ActiveModal::ColorPicker && m_state.colorPicker.editingHex) {
-        auto& buf = m_state.colorPicker.hexBuffer;
-        if (ch == L'\b') { if (!buf.empty()) buf.pop_back(); }
-        else if (ch == L'\r') {
-            uint32_t col = 0;
-            if (ColorConv::HexToBgra(buf, col)) m_state.colorPicker.hsva = ColorConv::BgraToHsva(col);
-            m_state.colorPicker.editingHex = false;
-        } else if (buf.size() < 9 && (ch == L'#' || iswxdigit(ch))) {
-            buf.push_back(static_cast<wchar_t>(towupper(ch)));
+    if (m_state.activeModal == ActiveModal::ColorPicker) {
+        auto& cp = m_state.colorPicker;
+        if (cp.editingHex) {
+            auto& buf = cp.hexBuffer;
+            if (ch == L'\b') {
+                if (cp.selectAll) { buf.clear(); cp.selectAll = false; }
+                else if (!buf.empty()) buf.pop_back();
+            } else if (ch == L'\r') {
+                CommitPickerInputs(cp);
+            } else if (ch == L'#' || iswxdigit(ch)) {
+                if (cp.selectAll) { buf.clear(); cp.selectAll = false; }
+                if (buf.size() < 9) buf.push_back(static_cast<wchar_t>(towupper(ch)));
+                uint32_t col = 0;
+                if (ColorConv::HexToBgra(buf, col)) cp.hsva = ColorConv::BgraToHsva(col);
+            }
+            Invalidate();
+        } else if (cp.activeRgbaField >= 1 && cp.activeRgbaField <= 4) {
+            auto& buf = cp.rgbaBuffer;
+            if (ch == L'\b') {
+                if (cp.selectAll) { buf.clear(); cp.selectAll = false; }
+                else if (!buf.empty()) buf.pop_back();
+            } else if (ch == L'\r') {
+                CommitPickerInputs(cp);
+            } else if (ch >= L'0' && ch <= L'9') {
+                if (cp.selectAll) { buf.clear(); cp.selectAll = false; }
+                if (buf.size() < 3) buf.push_back(ch);
+            }
+            if (!buf.empty() && cp.activeRgbaField != 0) {
+                uint8_t v = static_cast<uint8_t>(std::clamp(_wtoi(buf.c_str()), 0, 255));
+                uint32_t cur = SetPickerChannel(ColorConv::HsvaToBgra(cp.hsva), cp.activeRgbaField, v);
+                cp.hsva = ColorConv::BgraToHsva(cur);
+                cp.hexBuffer = ColorConv::BgraToHex(cur, true);
+            }
+            Invalidate();
         }
-        Invalidate();
     } else if (m_state.activeModal == ActiveModal::NewCanvas && m_state.newModal.activeField != 0) {
-        auto& buf = m_state.newModal.editBuffer;
-        if (ch == L'\b') { if (!buf.empty()) buf.pop_back(); }
-        else if (ch >= L'0' && ch <= L'9' && buf.size() < 5) buf.push_back(ch);
+        auto& nm = m_state.newModal;
+        auto& buf = nm.editBuffer;
+        if (ch == L'\b') {
+            if (nm.selectAll) { buf.clear(); nm.selectAll = false; }
+            else if (!buf.empty()) buf.pop_back();
+        } else if (ch >= L'0' && ch <= L'9') {
+            if (nm.selectAll) { buf.clear(); nm.selectAll = false; }
+            if (buf.size() < 5) buf.push_back(ch);
+        }
+        if (!buf.empty()) {
+            uint32_t pv = std::clamp<uint32_t>(_wtoi(buf.c_str()), 1u, 8192u);
+            if (nm.activeField == 1) nm.width = pv;
+            else if (nm.activeField == 2) nm.height = pv;
+        }
         Invalidate();
     } else if (m_state.activeModal == ActiveModal::Resize && m_state.resizeModal.activeField != 0) {
         auto& rm = m_state.resizeModal;
@@ -1666,25 +2351,62 @@ void AppWindow::HandleModalChar(wchar_t ch) {
 
 void AppWindow::HandleModalKeyDown(WPARAM vk) {
     if (vk == VK_ESCAPE) { CloseModal(); return; }
-    if (m_state.activeModal == ActiveModal::Resize) {
+    bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    int step = shift ? 10 : 1;
+
+    if (m_state.activeModal == ActiveModal::ColorPicker) {
+        auto& cp = m_state.colorPicker;
+        if (ctrl && vk == 'C') {
+            uint32_t cur = ColorConv::HsvaToBgra(cp.hsva);
+            ImageIO::CopyTextToClipboard(m_hWnd, ColorConv::BgraToHex(cur, true));
+            return;
+        }
+        if (ctrl && vk == 'V') {
+            std::wstring txt;
+            uint32_t col = 0;
+            if (ImageIO::PasteTextFromClipboard(m_hWnd, txt) && ColorConv::HexToBgra(txt, col)) {
+                cp.hsva = ColorConv::BgraToHsva(col);
+                cp.hexBuffer = ColorConv::BgraToHex(col, true);
+                if (cp.activeRgbaField >= 1 && cp.activeRgbaField <= 4) {
+                    cp.rgbaBuffer = std::to_wstring(GetPickerChannel(col, cp.activeRgbaField));
+                    cp.selectAll = true;
+                } else if (cp.editingHex) {
+                    cp.selectAll = true;
+                }
+                Invalidate();
+            }
+            return;
+        }
+        if (ctrl && vk == 'A' && (cp.editingHex || cp.activeRgbaField != 0)) {
+            cp.selectAll = true;
+            Invalidate();
+            return;
+        }
+        if ((vk == VK_UP || vk == VK_DOWN) && cp.activeRgbaField >= 1 && cp.activeRgbaField <= 4) {
+            StepPickerChannel(cp, cp.activeRgbaField, (vk == VK_UP) ? step : -step);
+            Invalidate();
+            return;
+        }
+        if (vk == VK_TAB) {
+            static const UiHitId kOrder[5] = { UiHitId::PickerHexBox, UiHitId::PickerRBox, UiHitId::PickerGBox, UiHitId::PickerBBox, UiHitId::PickerABox };
+            int curIdx = cp.editingHex ? 0 : (cp.activeRgbaField >= 1 && cp.activeRgbaField <= 4 ? cp.activeRgbaField : -1);
+            int nextIdx = (curIdx < 0) ? 0 : ((curIdx + (shift ? 4 : 1)) % 5);
+            HandleModalClick(UiHitBox{ kOrder[nextIdx], -1, {} }, POINT{});
+            return;
+        }
+    } else if (m_state.activeModal == ActiveModal::NewCanvas) {
+        auto& nm = m_state.newModal;
+        if (vk == VK_UP)   { StepNewField(nm, nm.activeField == 2 ? 2 : 1,  step); Invalidate(); return; }
+        if (vk == VK_DOWN) { StepNewField(nm, nm.activeField == 2 ? 2 : 1, -step); Invalidate(); return; }
+        if (ctrl && vk == 'A' && nm.activeField != 0) { nm.selectAll = true; Invalidate(); return; }
+    } else if (m_state.activeModal == ActiveModal::Resize) {
         auto& rm = m_state.resizeModal;
-        int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
-        if (vk == VK_UP) {
-            StepResizeField(rm, rm.activeField == 2 ? 2 : 1, step);
-            Invalidate();
-            return;
-        }
-        if (vk == VK_DOWN) {
-            StepResizeField(rm, rm.activeField == 2 ? 2 : 1, -step);
-            Invalidate();
-            return;
-        }
-        if (vk == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) && rm.activeField != 0) {
-            rm.selectAll = true;
-            Invalidate();
-            return;
-        }
+        if (vk == VK_UP)   { StepResizeField(rm, rm.activeField == 2 ? 2 : 1,  step); Invalidate(); return; }
+        if (vk == VK_DOWN) { StepResizeField(rm, rm.activeField == 2 ? 2 : 1, -step); Invalidate(); return; }
+        if (ctrl && vk == 'A' && rm.activeField != 0) { rm.selectAll = true; Invalidate(); return; }
     }
+
     if (vk == VK_TAB) {
         if (m_state.activeModal == ActiveModal::NewCanvas) {
             UiHitId target = (m_state.newModal.activeField == 1) ? UiHitId::NewHBox : UiHitId::NewWBox;
@@ -1702,8 +2424,10 @@ void AppWindow::HandleModalKeyDown(WPARAM vk) {
             HandleModalClick(UiHitBox{ UiHitId::NewCreate, -1, {} }, POINT{});
         } else if (m_state.activeModal == ActiveModal::Resize) {
             HandleModalClick(UiHitBox{ UiHitId::ResizeApply, -1, {} }, POINT{});
-        } else if (m_state.activeModal == ActiveModal::ColorPicker && !m_state.colorPicker.editingHex) {
+        } else if (m_state.activeModal == ActiveModal::ColorPicker) {
             HandleModalClick(UiHitBox{ UiHitId::PickerApply, -1, {} }, POINT{});
+        } else if (m_state.activeModal == ActiveModal::AdjustBC) {
+            HandleModalClick(UiHitBox{ UiHitId::BcApply, -1, {} }, POINT{});
         }
     }
 }
@@ -1726,6 +2450,7 @@ void AppWindow::HandleCanvasMouseDown(POINT pt, bool rightButton) {
         if (ix >= 0 && iy >= 0 && ix < static_cast<int>(m_canvas.GetWidth()) && iy < static_cast<int>(m_canvas.GetHeight())) {
             uint32_t sampled = m_canvas.SamplePixel(ix, iy);
             m_tools.AddRecentColor(sampled);
+            SaveRecentColors();
             if (rightButton) m_tools.secondaryColor = sampled;
             else m_tools.primaryColor = sampled;
             if (m_tools.eyedropperAutoReturn) {
@@ -1782,12 +2507,13 @@ void AppWindow::HandleCanvasMouseDown(POINT pt, bool rightButton) {
     if (m_tools.activeTool == ToolType::Brush) {
         m_isDrawing = true;
         m_drawRightButton = rightButton;
+        float effSize = m_penActive ? std::max(1.0f, m_tools.brushSize * (0.25f + 0.75f * m_penPressure)) : m_tools.brushSize;
         m_canvas.BeginStroke(false);
         if (shiftDown && m_tools.hasLastStrokeEnd) {
             m_canvas.DrawBrushSegment(m_tools.lastStrokeEndX, m_tools.lastStrokeEndY, cx, cy,
-                                      col, m_tools.brushSize, m_tools.brushHardness, m_tools.brushOpacity);
+                                      col, effSize, m_tools.brushHardness, m_tools.brushOpacity);
         } else {
-            m_canvas.DrawBrushSegment(cx, cy, cx, cy, col, m_tools.brushSize, m_tools.brushHardness, m_tools.brushOpacity);
+            m_canvas.DrawBrushSegment(cx, cy, cx, cy, col, effSize, m_tools.brushHardness, m_tools.brushOpacity);
         }
         m_lastDrawX = m_strokeMidX = m_strokeCtrlX = cx;
         m_lastDrawY = m_strokeMidY = m_strokeCtrlY = cy;
@@ -1800,13 +2526,27 @@ void AppWindow::HandleCanvasMouseDown(POINT pt, bool rightButton) {
     if (m_tools.activeTool == ToolType::Eraser) {
         m_isDrawing = true;
         m_drawRightButton = rightButton;
-        bool toTrans = (m_tools.eraserMode == EraserMode::Transparent);
-        m_canvas.BeginStroke(toTrans);
-        if (shiftDown && m_tools.hasLastStrokeEnd) {
-            m_canvas.DrawEraserSegment(m_tools.lastStrokeEndX, m_tools.lastStrokeEndY, cx, cy,
-                                       m_tools.eraserSize, m_tools.eraserRound, toTrans, m_tools.secondaryColor);
+        if (rightButton) {
+            // Right-click Color-Replacer Eraser: replaces Color 1 with Color 2 within tolerance
+            m_canvas.BeginStroke(false);
+            int tol = std::max(5, m_tools.fillTolerance);
+            if (shiftDown && m_tools.hasLastStrokeEnd) {
+                m_canvas.DrawColorReplaceSegment(m_tools.lastStrokeEndX, m_tools.lastStrokeEndY, cx, cy,
+                                                 m_tools.eraserSize, m_tools.eraserRound,
+                                                 m_tools.primaryColor, m_tools.secondaryColor, tol);
+            } else {
+                m_canvas.DrawColorReplaceSegment(cx, cy, cx, cy, m_tools.eraserSize, m_tools.eraserRound,
+                                                 m_tools.primaryColor, m_tools.secondaryColor, tol);
+            }
         } else {
-            m_canvas.DrawEraserSegment(cx, cy, cx, cy, m_tools.eraserSize, m_tools.eraserRound, toTrans, m_tools.secondaryColor);
+            bool toTrans = (m_tools.eraserMode == EraserMode::Transparent);
+            m_canvas.BeginStroke(toTrans);
+            if (shiftDown && m_tools.hasLastStrokeEnd) {
+                m_canvas.DrawEraserSegment(m_tools.lastStrokeEndX, m_tools.lastStrokeEndY, cx, cy,
+                                           m_tools.eraserSize, m_tools.eraserRound, toTrans, m_tools.secondaryColor);
+            } else {
+                m_canvas.DrawEraserSegment(cx, cy, cx, cy, m_tools.eraserSize, m_tools.eraserRound, toTrans, m_tools.secondaryColor);
+            }
         }
         m_lastDrawX = m_strokeMidX = m_strokeCtrlX = cx;
         m_lastDrawY = m_strokeMidY = m_strokeCtrlY = cy;
@@ -1817,9 +2557,93 @@ void AppWindow::HandleCanvasMouseDown(POINT pt, bool rightButton) {
     }
 
     if (IsShapeTool(m_tools.activeTool)) {
+        auto& p = m_tools.shapePreview;
+
+        if (m_tools.activeTool == ToolType::Polygon) {
+            if (p.active && p.tool == ToolType::Polygon && p.buildingPolygon) {
+                if (rightButton && p.polyPoints.size() >= 2) {
+                    p.buildingPolygon = false;
+                    p.interactive = true;
+                    Invalidate();
+                    return;
+                }
+                float snapDist = 8.0f / std::max(0.25f, m_state.zoom);
+                if (p.polyPoints.size() >= 3 &&
+                    std::hypot(cx - p.polyPoints[0].x, cy - p.polyPoints[0].y) <= snapDist) {
+                    p.buildingPolygon = false;
+                    p.interactive = true;
+                    Invalidate();
+                    return;
+                }
+                D2D1_POINT_2F v = D2D1::Point2F(cx, cy);
+                if (shiftDown && !p.polyPoints.empty()) {
+                    ConstrainShape(ToolType::Line, p.polyPoints.back().x, p.polyPoints.back().y, v.x, v.y);
+                }
+                p.polyPoints.push_back(v);
+                p.hoverPt = v;
+                m_isDrawing = true;
+                SetCapture(m_hWnd);
+                Invalidate();
+                return;
+            }
+            if (p.active) CommitPendingShape();
+            m_isDrawing = true;
+            m_drawRightButton = rightButton;
+            p.Reset();
+            p.active = true;
+            p.tool = ToolType::Polygon;
+            p.buildingPolygon = true;
+            p.polyPoints.push_back(D2D1::Point2F(cx, cy));
+            p.hoverPt = D2D1::Point2F(cx, cy);
+            p.strokeColor = col;
+            p.fillColor = altCol;
+            p.strokeWidth = m_tools.shapeStrokeWidth;
+            p.style = m_tools.shapeStyle;
+            p.antiAlias = m_tools.shapeAntiAlias;
+            SetCapture(m_hWnd);
+            Invalidate();
+            return;
+        }
+
+        if (m_tools.activeTool == ToolType::Curve) {
+            if (p.active && p.tool == ToolType::Curve && (p.curveStage == 1 || p.curveStage == 2)) {
+                m_isDrawing = true;
+                if (p.curveStage == 1) {
+                    p.cx1 = cx; p.cy1 = cy;
+                    float b1x = p.x0 + (p.x1 - p.x0) / 3.0f;
+                    float b1y = p.y0 + (p.y1 - p.y0) / 3.0f;
+                    p.cx2 = p.x0 + (p.x1 - p.x0) * (2.0f / 3.0f) + (cx - b1x) * 0.5f;
+                    p.cy2 = p.y0 + (p.y1 - p.y0) * (2.0f / 3.0f) + (cy - b1y) * 0.5f;
+                } else {
+                    p.cx2 = cx; p.cy2 = cy;
+                }
+                SetCapture(m_hWnd);
+                Invalidate();
+                return;
+            }
+            if (p.active) CommitPendingShape();
+            m_isDrawing = true;
+            m_drawRightButton = rightButton;
+            p.Reset();
+            p.active = true;
+            p.tool = ToolType::Curve;
+            p.curveStage = 0;
+            p.x0 = p.x1 = p.cx1 = p.cx2 = cx;
+            p.y0 = p.y1 = p.cy1 = p.cy2 = cy;
+            p.strokeColor = col;
+            p.fillColor = altCol;
+            p.strokeWidth = m_tools.shapeStrokeWidth;
+            p.style = m_tools.shapeStyle;
+            p.antiAlias = m_tools.shapeAntiAlias;
+            SetCapture(m_hWnd);
+            Invalidate();
+            return;
+        }
+
+        if (p.active) CommitPendingShape();
         m_isDrawing = true;
         m_drawRightButton = rightButton;
-        auto& p = m_tools.shapePreview;
+        p.Reset();
         p.active = true;
         p.tool = m_tools.activeTool;
         p.x0 = p.x1 = cx;
@@ -1841,17 +2665,52 @@ void AppWindow::HandleCanvasMouseDown(POINT pt, bool rightButton) {
                 ShowSelectionContextMenu(pt);
                 return;
             }
-            LiftFloatingSelectionIfNeeded();
+            if (GetKeyState(VK_CONTROL) & 0x8000) {
+                // Ctrl+Drag clones the active selection while leaving the underlying pixels intact
+                if (!sel.lifted) {
+                    m_canvas.CopyRegion(sel.GetRect(), sel.pixels);
+                    sel.lifted = true;
+                    sel.liftedFromCanvas = false;
+                    sel.useTransparentKey = m_tools.transparentSelection;
+                    sel.keyColor = m_tools.secondaryColor;
+                    sel.BumpRevision();
+                } else {
+                    int sx = sel.x, sy = sel.y, sw = sel.w, sh = sel.h;
+                    std::vector<uint32_t> clonePix = sel.pixels;
+                    CommitFloatingSelection();
+                    sel.active = true;
+                    sel.lifted = true;
+                    sel.liftedFromCanvas = false;
+                    sel.x = sx; sel.y = sy; sel.w = sw; sel.h = sh;
+                    sel.pixels = std::move(clonePix);
+                    sel.useTransparentKey = m_tools.transparentSelection;
+                    sel.keyColor = m_tools.secondaryColor;
+                    sel.BumpRevision();
+                }
+            } else {
+                LiftFloatingSelectionIfNeeded();
+            }
             m_draggingSelMove = true;
             m_selDragStartX = ix;
             m_selDragStartY = iy;
             m_selOrigX = sel.x;
             m_selOrigY = sel.y;
             SetCapture(m_hWnd);
+            Invalidate();
             return;
         }
         if (rightButton) return;
         CommitFloatingSelection();
+        if (m_tools.freeformSelect) {
+            int clampX = std::clamp(ix, 0, std::max(0, static_cast<int>(m_canvas.GetWidth()) - 1));
+            int clampY = std::clamp(iy, 0, std::max(0, static_cast<int>(m_canvas.GetHeight()) - 1));
+            m_draggingLasso = true;
+            m_tools.lassoPath.clear();
+            m_tools.lassoPath.push_back(POINT{ clampX, clampY });
+            SetCapture(m_hWnd);
+            Invalidate();
+            return;
+        }
         m_draggingSelCreate = true;
         m_selDragStartX = std::clamp(ix, 0, static_cast<int>(m_canvas.GetWidth()));
         m_selDragStartY = std::clamp(iy, 0, static_cast<int>(m_canvas.GetHeight()));
@@ -1868,9 +2727,14 @@ void AppWindow::HandleCanvasMouseDown(POINT pt, bool rightButton) {
 
     if (m_tools.activeTool == ToolType::Text) {
         if (m_tools.textEditor.active) {
-            const auto& ed = m_tools.textEditor;
+            auto& ed = m_tools.textEditor;
             bool inside = (ix >= ed.x && ix <= ed.x + ed.w && iy >= ed.y && iy <= ed.y + ed.h);
-            if (inside) return;
+            if (inside) {
+                ed.caretPos = m_renderer.HitTestTextCaret(ed, cx - static_cast<float>(ed.x), cy - static_cast<float>(ed.y));
+                m_state.caretVisible = true;
+                Invalidate();
+                return;
+            }
             CommitTextEditor();
         }
         m_textDraggingBox = true;
@@ -1897,6 +2761,83 @@ void AppWindow::HandleCanvasMouseMove(POINT pt) {
     int iy = static_cast<int>(std::floor(cy));
     m_state.cursorCanvasX = ix;
     m_state.cursorCanvasY = iy;
+
+    if (m_shapeDragHandle >= 0 && m_tools.shapePreview.active) {
+        auto& p = m_tools.shapePreview;
+        float dx = cx - m_shapeDragStartX;
+        float dy = cy - m_shapeDragStartY;
+        bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (m_shapeDragHandle == 8) {
+            TranslateShape(p, m_shapeOrig, dx, dy);
+        } else if (m_shapeDragHandle == 10) {
+            p.x0 = cx; p.y0 = cy;
+            if (shift) ConstrainShape(ToolType::Line, p.x1, p.y1, p.x0, p.y0);
+        } else if (m_shapeDragHandle == 11) {
+            p.x1 = cx; p.y1 = cy;
+            if (shift) ConstrainShape(ToolType::Line, p.x0, p.y0, p.x1, p.y1);
+        } else if (m_shapeDragHandle == 12) {
+            p.cx1 = cx; p.cy1 = cy;
+            if (p.curveStage < 3) p.curveStage = 3;
+        } else if (m_shapeDragHandle == 13) {
+            p.cx2 = cx; p.cy2 = cy;
+            if (p.curveStage < 3) p.curveStage = 3;
+        } else if (m_shapeDragHandle >= 0 && m_shapeDragHandle <= 7) {
+            D2D1_RECT_F ob = m_shapeOrig.GetBounds();
+            D2D1_RECT_F nb = ob;
+            int h = m_shapeDragHandle;
+            if (h == 0 || h == 6 || h == 7) nb.left   = std::min(nb.right - 1.0f,  nb.left + dx);
+            if (h == 2 || h == 3 || h == 4) nb.right  = std::max(nb.left + 1.0f,   nb.right + dx);
+            if (h == 0 || h == 1 || h == 2) nb.top    = std::min(nb.bottom - 1.0f, nb.top + dy);
+            if (h == 4 || h == 5 || h == 6) nb.bottom = std::max(nb.top + 1.0f,    nb.bottom + dy);
+
+            float ow = std::max(1.0f, ob.right - ob.left);
+            float oh = std::max(1.0f, ob.bottom - ob.top);
+            bool isCorner = (h == 0 || h == 2 || h == 4 || h == 6);
+            if (shift && isCorner) {
+                float aspect = ow / oh;
+                float curW = std::max(1.0f, nb.right - nb.left);
+                float curH = std::max(1.0f, nb.bottom - nb.top);
+                if (curW / ow >= curH / oh) curH = std::max(1.0f, curW / aspect);
+                else                        curW = std::max(1.0f, curH * aspect);
+                if (h == 0 || h == 6) nb.left = nb.right - curW;
+                else                  nb.right = nb.left + curW;
+                if (h == 0 || h == 2) nb.top = nb.bottom - curH;
+                else                  nb.bottom = nb.top + curH;
+            }
+            if (p.tool == ToolType::Polygon && p.polyPoints.size() == m_shapeOrig.polyPoints.size()) {
+                for (size_t i = 0; i < p.polyPoints.size(); ++i) {
+                    p.polyPoints[i].x = nb.left + ((m_shapeOrig.polyPoints[i].x - ob.left) / ow) * (nb.right - nb.left);
+                    p.polyPoints[i].y = nb.top  + ((m_shapeOrig.polyPoints[i].y - ob.top)  / oh) * (nb.bottom - nb.top);
+                }
+            } else {
+                p.x0 = nb.left; p.y0 = nb.top;
+                p.x1 = nb.right; p.y1 = nb.bottom;
+            }
+        }
+        Invalidate();
+        return;
+    }
+
+    if (m_draggingLasso) {
+        int clampX = std::clamp(ix, 0, std::max(0, static_cast<int>(m_canvas.GetWidth()) - 1));
+        int clampY = std::clamp(iy, 0, std::max(0, static_cast<int>(m_canvas.GetHeight()) - 1));
+        if (m_tools.lassoPath.empty() || m_tools.lassoPath.back().x != clampX || m_tools.lassoPath.back().y != clampY) {
+            m_tools.lassoPath.push_back(POINT{ clampX, clampY });
+            Invalidate();
+        }
+        return;
+    }
+
+    if (m_tools.activeTool == ToolType::Polygon && m_tools.shapePreview.active &&
+        m_tools.shapePreview.buildingPolygon && !m_isDrawing) {
+        D2D1_POINT_2F hp = D2D1::Point2F(cx, cy);
+        if ((GetKeyState(VK_SHIFT) & 0x8000) && !m_tools.shapePreview.polyPoints.empty()) {
+            ConstrainShape(ToolType::Line, m_tools.shapePreview.polyPoints.back().x, m_tools.shapePreview.polyPoints.back().y, hp.x, hp.y);
+        }
+        m_tools.shapePreview.hoverPt = hp;
+        Invalidate();
+        return;
+    }
 
     if (m_canvasResizeHandle >= 0) {
         int dx = ix - m_canvasResizeStartX;
@@ -2019,37 +2960,143 @@ void AppWindow::HandleCanvasMouseMove(POINT pt) {
             }
             m_strokeMoved = true;
         } else if (m_tools.activeTool == ToolType::Brush) {
+            float effSize = m_penActive ? std::max(1.0f, m_tools.brushSize * (0.25f + 0.75f * m_penPressure)) : m_tools.brushSize;
             float midX = (m_strokeCtrlX + cx) * 0.5f;
             float midY = (m_strokeCtrlY + cy) * 0.5f;
             m_canvas.DrawBrushCurve(m_strokeMidX, m_strokeMidY, m_strokeCtrlX, m_strokeCtrlY, midX, midY,
-                                    col, m_tools.brushSize, m_tools.brushHardness, m_tools.brushOpacity);
+                                    col, effSize, m_tools.brushHardness, m_tools.brushOpacity);
             m_strokeMidX = midX; m_strokeMidY = midY;
             m_strokeCtrlX = cx; m_strokeCtrlY = cy;
             m_lastDrawX = cx; m_lastDrawY = cy;
             m_strokeMoved = true;
         } else if (m_tools.activeTool == ToolType::Eraser) {
-            bool toTrans = (m_tools.eraserMode == EraserMode::Transparent);
             float midX = (m_strokeCtrlX + cx) * 0.5f;
             float midY = (m_strokeCtrlY + cy) * 0.5f;
-            m_canvas.DrawEraserCurve(m_strokeMidX, m_strokeMidY, m_strokeCtrlX, m_strokeCtrlY, midX, midY,
-                                     m_tools.eraserSize, m_tools.eraserRound, toTrans, m_tools.secondaryColor);
+            if (m_drawRightButton) {
+                int tol = std::max(5, m_tools.fillTolerance);
+                m_canvas.DrawColorReplaceCurve(m_strokeMidX, m_strokeMidY, m_strokeCtrlX, m_strokeCtrlY, midX, midY,
+                                               m_tools.eraserSize, m_tools.eraserRound,
+                                               m_tools.primaryColor, m_tools.secondaryColor, tol);
+            } else {
+                bool toTrans = (m_tools.eraserMode == EraserMode::Transparent);
+                m_canvas.DrawEraserCurve(m_strokeMidX, m_strokeMidY, m_strokeCtrlX, m_strokeCtrlY, midX, midY,
+                                         m_tools.eraserSize, m_tools.eraserRound, toTrans, m_tools.secondaryColor);
+            }
             m_strokeMidX = midX; m_strokeMidY = midY;
             m_strokeCtrlX = cx; m_strokeCtrlY = cy;
             m_lastDrawX = cx; m_lastDrawY = cy;
             m_strokeMoved = true;
         } else if (IsShapeTool(m_tools.activeTool) && m_tools.shapePreview.active) {
-            float x1 = cx, y1 = cy;
-            if (GetKeyState(VK_SHIFT) & 0x8000) {
-                ConstrainShape(m_tools.shapePreview.tool, m_tools.shapePreview.x0, m_tools.shapePreview.y0, x1, y1);
+            auto& p = m_tools.shapePreview;
+            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (p.tool == ToolType::Polygon && p.buildingPolygon) {
+                D2D1_POINT_2F hp = D2D1::Point2F(cx, cy);
+                if (p.polyPoints.size() == 1) {
+                    if (shift) ConstrainShape(ToolType::Line, p.polyPoints[0].x, p.polyPoints[0].y, hp.x, hp.y);
+                    p.hoverPt = hp;
+                } else if (p.polyPoints.size() >= 2) {
+                    if (shift) ConstrainShape(ToolType::Line, p.polyPoints[p.polyPoints.size() - 2].x,
+                                              p.polyPoints[p.polyPoints.size() - 2].y, hp.x, hp.y);
+                    p.polyPoints.back() = hp;
+                    p.hoverPt = hp;
+                }
+            } else if (p.tool == ToolType::Curve) {
+                if (p.curveStage == 0) {
+                    float x1 = cx, y1 = cy;
+                    if (shift) ConstrainShape(ToolType::Line, p.x0, p.y0, x1, y1);
+                    p.x1 = x1; p.y1 = y1;
+                    p.cx1 = p.x0 + (x1 - p.x0) / 3.0f;
+                    p.cy1 = p.y0 + (y1 - p.y0) / 3.0f;
+                    p.cx2 = p.x0 + (x1 - p.x0) * (2.0f / 3.0f);
+                    p.cy2 = p.y0 + (y1 - p.y0) * (2.0f / 3.0f);
+                } else if (p.curveStage == 1) {
+                    p.cx1 = cx; p.cy1 = cy;
+                    float b1x = p.x0 + (p.x1 - p.x0) / 3.0f;
+                    float b1y = p.y0 + (p.y1 - p.y0) / 3.0f;
+                    p.cx2 = p.x0 + (p.x1 - p.x0) * (2.0f / 3.0f) + (cx - b1x) * 0.5f;
+                    p.cy2 = p.y0 + (p.y1 - p.y0) * (2.0f / 3.0f) + (cy - b1y) * 0.5f;
+                } else if (p.curveStage == 2) {
+                    p.cx2 = cx; p.cy2 = cy;
+                }
+            } else {
+                float x1 = cx, y1 = cy;
+                if (shift) ConstrainShape(p.tool, p.x0, p.y0, x1, y1);
+                p.x1 = x1;
+                p.y1 = y1;
             }
-            m_tools.shapePreview.x1 = x1;
-            m_tools.shapePreview.y1 = y1;
         }
         Invalidate();
     }
 }
 
 void AppWindow::HandleCanvasMouseUp(POINT /*pt*/) {
+    if (m_shapeDragHandle >= 0) {
+        m_shapeDragHandle = -1;
+        ReleaseCapture();
+        Invalidate();
+        return;
+    }
+
+    if (m_draggingLasso) {
+        m_draggingLasso = false;
+        ReleaseCapture();
+        const auto& poly = m_tools.lassoPath;
+        if (poly.size() >= 3 && !m_canvas.IsEmpty()) {
+            int cw = static_cast<int>(m_canvas.GetWidth());
+            int ch = static_cast<int>(m_canvas.GetHeight());
+            int minX = cw, minY = ch, maxX = 0, maxY = 0;
+            for (const auto& p : poly) {
+                minX = std::min<int>(minX, p.x); maxX = std::max<int>(maxX, p.x);
+                minY = std::min<int>(minY, p.y); maxY = std::max<int>(maxY, p.y);
+            }
+            RECT box = {
+                std::clamp(minX, 0, cw),
+                std::clamp(minY, 0, ch),
+                std::clamp(maxX + 1, 0, cw),
+                std::clamp(maxY + 1, 0, ch)
+            };
+            int bw = box.right - box.left;
+            int bh = box.bottom - box.top;
+            if (bw >= 2 && bh >= 2) {
+                std::vector<uint8_t> mask;
+                Canvas::BuildPolygonMask(box.left, box.top, bw, bh, poly, mask);
+                bool any = false;
+                for (uint8_t m : mask) { if (m) { any = true; break; } }
+                if (any) {
+                    std::vector<uint32_t> origPatch;
+                    m_canvas.CopyRegion(box, origPatch);
+                    std::vector<uint32_t> liftedPix(origPatch.size(), 0u);
+                    std::vector<uint32_t> clearedCanvas = origPatch;
+                    uint32_t clearCol = (m_tools.eraserMode == EraserMode::Transparent) ? 0x00000000u : m_tools.secondaryColor;
+                    for (size_t i = 0; i < mask.size() && i < origPatch.size(); ++i) {
+                        if (mask[i]) {
+                            liftedPix[i] = origPatch[i];
+                            clearedCanvas[i] = clearCol;
+                        }
+                    }
+                    m_canvas.WriteRegionRaw(box, clearedCanvas);
+                    auto& sel = m_tools.selection;
+                    sel.Reset();
+                    sel.active = true;
+                    sel.lifted = true;
+                    sel.liftedFromCanvas = true;
+                    sel.liftOrigRect = box;
+                    sel.liftOrigCanvasPixels = std::move(origPatch);
+                    sel.x = box.left;
+                    sel.y = box.top;
+                    sel.w = bw;
+                    sel.h = bh;
+                    sel.pixels = std::move(liftedPix);
+                    sel.useTransparentKey = m_tools.transparentSelection;
+                    sel.keyColor = m_tools.secondaryColor;
+                    sel.BumpRevision();
+                }
+            }
+        }
+        m_tools.lassoPath.clear();
+        Invalidate();
+        return;
+    }
     if (m_canvasResizeHandle >= 0) {
         RECT pr = m_state.resizePreviewRect;
         int origW = static_cast<int>(m_canvas.GetWidth());
@@ -2122,13 +3169,30 @@ void AppWindow::HandleCanvasMouseUp(POINT /*pt*/) {
         m_isDrawing = false;
         ReleaseCapture();
         if (IsShapeTool(m_tools.activeTool) && m_tools.shapePreview.active) {
-            RECT dr = {};
-            std::vector<uint32_t> before, after;
-            if (ImageIO::RasterizeShape(m_renderer.GetD2DFactory(), m_canvas, m_tools.shapePreview, dr, before, after)) {
-                m_history.PushPatch(dr, std::move(before), std::move(after));
-                MarkModified(true);
+            auto& p = m_tools.shapePreview;
+            if (p.tool == ToolType::Polygon && p.buildingPolygon) {
+                if (p.polyPoints.size() == 1 &&
+                    std::hypot(p.hoverPt.x - p.polyPoints[0].x, p.hoverPt.y - p.polyPoints[0].y) >= 3.0f / std::max(0.25f, m_state.zoom)) {
+                    p.polyPoints.push_back(p.hoverPt);
+                }
+            } else if (p.tool == ToolType::Curve) {
+                if (p.curveStage == 0) {
+                    if (std::hypot(p.x1 - p.x0, p.y1 - p.y0) < 1.5f) p.Reset();
+                    else { p.curveStage = 1; p.interactive = true; }
+                } else if (p.curveStage == 1) {
+                    p.curveStage = 2;
+                    p.interactive = true;
+                } else if (p.curveStage == 2) {
+                    p.curveStage = 3;
+                    p.interactive = true;
+                }
+            } else {
+                if (std::hypot(p.x1 - p.x0, p.y1 - p.y0) < 1.5f) {
+                    p.Reset();
+                } else {
+                    p.interactive = true;
+                }
             }
-            m_tools.shapePreview.active = false;
         } else if (m_canvas.IsStrokeActive()) {
             // Flush final curve tail from midpoint to exact release point
             if (m_strokeMoved) {
@@ -2145,12 +3209,20 @@ void AppWindow::HandleCanvasMouseUp(POINT /*pt*/) {
                                                    col, m_tools.pencilSize);
                     }
                 } else if (m_tools.activeTool == ToolType::Brush) {
+                    float effSize = m_penActive ? std::max(1.0f, m_tools.brushSize * (0.25f + 0.75f * m_penPressure)) : m_tools.brushSize;
                     m_canvas.DrawBrushSegment(m_strokeMidX, m_strokeMidY, m_strokeCtrlX, m_strokeCtrlY,
-                                              col, m_tools.brushSize, m_tools.brushHardness, m_tools.brushOpacity);
+                                              col, effSize, m_tools.brushHardness, m_tools.brushOpacity);
                 } else if (m_tools.activeTool == ToolType::Eraser) {
-                    bool toTrans = (m_tools.eraserMode == EraserMode::Transparent);
-                    m_canvas.DrawEraserSegment(m_strokeMidX, m_strokeMidY, m_strokeCtrlX, m_strokeCtrlY,
-                                               m_tools.eraserSize, m_tools.eraserRound, toTrans, m_tools.secondaryColor);
+                    if (m_drawRightButton) {
+                        int tol = std::max(5, m_tools.fillTolerance);
+                        m_canvas.DrawColorReplaceSegment(m_strokeMidX, m_strokeMidY, m_strokeCtrlX, m_strokeCtrlY,
+                                                         m_tools.eraserSize, m_tools.eraserRound,
+                                                         m_tools.primaryColor, m_tools.secondaryColor, tol);
+                    } else {
+                        bool toTrans = (m_tools.eraserMode == EraserMode::Transparent);
+                        m_canvas.DrawEraserSegment(m_strokeMidX, m_strokeMidY, m_strokeCtrlX, m_strokeCtrlY,
+                                                   m_tools.eraserSize, m_tools.eraserRound, toTrans, m_tools.secondaryColor);
+                    }
                 }
                 m_strokeMoved = false;
             }
@@ -2232,15 +3304,52 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             Invalidate();
             return 0;
 
+        case WM_POINTERDOWN:
+        case WM_POINTERUPDATE:
+        case WM_POINTERUP: {
+            UINT32 pid = GET_POINTERID_WPARAM(wParam);
+            POINTER_INPUT_TYPE ptType = PT_POINTER;
+            if (msg == WM_POINTERUP) {
+                m_penActive = false;
+                m_penPressure = 1.0f;
+            } else if (GetPointerType(pid, &ptType) && ptType == PT_PEN) {
+                POINTER_PEN_INFO pi = {};
+                if (GetPointerPenInfo(pid, &pi) && pi.pressure > 0) {
+                    m_penActive = true;
+                    m_penPressure = std::clamp(pi.pressure / 1024.0f, 0.08f, 1.0f);
+                } else {
+                    m_penActive = false;
+                    m_penPressure = 1.0f;
+                }
+            } else {
+                m_penActive = false;
+                m_penPressure = 1.0f;
+            }
+            break; // Let DefWindowProcW synthesize standard mouse input
+        }
+
         case WM_TIMER:
             if (wParam == kTimerCaret) {
                 bool needBlink = m_tools.textEditor.active ||
-                                 (m_state.activeModal == ActiveModal::ColorPicker && m_state.colorPicker.editingHex) ||
+                                 (m_state.activeModal == ActiveModal::ColorPicker &&
+                                  (m_state.colorPicker.editingHex || m_state.colorPicker.activeRgbaField != 0)) ||
                                  (m_state.activeModal == ActiveModal::NewCanvas && m_state.newModal.activeField != 0) ||
                                  (m_state.activeModal == ActiveModal::Resize && m_state.resizeModal.activeField != 0);
                 if (needBlink) {
                     m_state.caretVisible = !m_state.caretVisible;
                     Invalidate();
+                }
+            } else if (wParam == kTimerSpinRepeat) {
+                if (m_heldSpinId == UiHitId::None || !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
+                    KillTimer(m_hWnd, kTimerSpinRepeat);
+                    m_heldSpinId = UiHitId::None;
+                } else if (m_spinRepeatDelayTicks > 0) {
+                    --m_spinRepeatDelayTicks;
+                } else {
+                    UiHitBox curHit = m_renderer.HitTest(m_state.mousePt);
+                    if (curHit.id == m_heldSpinId) {
+                        TriggerRepeatableButton(m_heldSpinId);
+                    }
                 }
             }
             return 0;
@@ -2249,7 +3358,11 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             HDROP hDrop = reinterpret_cast<HDROP>(wParam);
             wchar_t path[MAX_PATH * 2] = {};
             if (DragQueryFileW(hDrop, 0, path, ARRAYSIZE(path)) > 0) {
-                if (ConfirmDiscardIfModified()) LoadFile(path);
+                if (GetKeyState(VK_SHIFT) & 0x8000) {
+                    InsertImageFromFile(path);
+                } else if (ConfirmDiscardIfModified()) {
+                    LoadFile(path);
+                }
             }
             DragFinish(hDrop);
             return 0;
@@ -2268,6 +3381,8 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
             if (m_state.colorPicker.draggingPart > 0) { UpdateColorPickerFromPoint(pt, m_state.colorPicker.draggingPart); return 0; }
             if (m_state.exportModal.draggingQuality)  { UpdateExportQualitySlider(pt); return 0; }
+            if (m_state.bcDraggingBri)                { UpdateAdjustBCSlider(pt, false); return 0; }
+            if (m_state.bcDraggingCon)                { UpdateAdjustBCSlider(pt, true); return 0; }
             if (m_draggingScrollAxis > 0)             { UpdateScrollFromPoint(pt, m_draggingScrollAxis); return 0; }
             if (m_draggingSliderIdx == 10)            { UpdateStatusZoomSlider(pt); return 0; }
             if (m_draggingSliderIdx >= 0)             { UpdateContextSlider(pt, m_draggingSliderIdx); return 0; }
@@ -2290,6 +3405,22 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 UiHitBox hit = m_renderer.HitTest(pt);
                 if (hit.id == UiHitId::ColorSlot1) { m_tools.editingColorSlot = 0; OpenColorPicker(); return 0; }
                 if (hit.id == UiHitId::ColorSlot2) { m_tools.editingColorSlot = 1; OpenColorPicker(); return 0; }
+                if (hit.id == UiHitId::None && m_tools.activeTool == ToolType::Polygon &&
+                    m_tools.shapePreview.active && m_tools.shapePreview.buildingPolygon) {
+                    auto& pp = m_tools.shapePreview.polyPoints;
+                    if (pp.size() >= 3 &&
+                        std::hypot(pp.back().x - pp[pp.size() - 2].x, pp.back().y - pp[pp.size() - 2].y) < 3.0f) {
+                        pp.pop_back();
+                    }
+                    if (pp.size() >= 2) {
+                        m_tools.shapePreview.buildingPolygon = false;
+                        m_tools.shapePreview.interactive = true;
+                        m_isDrawing = false;
+                        ReleaseCapture();
+                        Invalidate();
+                        return 0;
+                    }
+                }
             }
             [[fallthrough]];
         }
@@ -2308,10 +3439,39 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
             UiHitBox hit = m_renderer.HitTest(pt);
             if (m_state.activeModal != ActiveModal::None) {
-                if (!right) HandleModalClick(hit, pt);
+                if (!right) {
+                    HandleModalClick(hit, pt);
+                    if (m_state.activeModal != ActiveModal::None && IsRepeatableHit(hit.id)) {
+                        m_heldSpinId = hit.id;
+                        m_spinRepeatDelayTicks = 5;
+                        SetTimer(m_hWnd, kTimerSpinRepeat, 60, nullptr);
+                    }
+                }
                 return 0;
             }
 
+            if (m_state.fontDropdownOpen) {
+                if (hit.id != UiHitId::CtxFontCycle && hit.id != UiHitId::FontDropList && hit.id != UiHitId::FontDropItem) {
+                    m_state.fontDropdownOpen = false;
+                    Invalidate();
+                    if (hit.id == UiHitId::None) return 0;
+                }
+            }
+
+            if (hit.id == UiHitId::ShapeHandle && !right && m_tools.shapePreview.active) {
+                bool curveBending = (hit.itemIndex == 8 && m_tools.shapePreview.tool == ToolType::Curve &&
+                                     m_tools.shapePreview.curveStage < 3);
+                if (!curveBending) {
+                    float cx = 0, cy = 0;
+                    m_renderer.ScreenToCanvas(pt, m_canvas, m_state.zoom, m_state.panX, m_state.panY, cx, cy);
+                    m_shapeDragHandle = hit.itemIndex;
+                    m_shapeDragStartX = cx;
+                    m_shapeDragStartY = cy;
+                    m_shapeOrig = m_tools.shapePreview;
+                    SetCapture(m_hWnd);
+                    return 0;
+                }
+            }
             if (hit.id == UiHitId::CtxSlider && !right) {
                 m_draggingSliderIdx = hit.itemIndex;
                 SetCapture(m_hWnd);
@@ -2325,6 +3485,8 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (hit.id == UiHitId::CanvasHandle && !right) {
+                CommitPendingShape();
+                CommitFloatingSelection();
                 float cx = 0, cy = 0;
                 m_renderer.ScreenToCanvas(pt, m_canvas, m_state.zoom, m_state.panX, m_state.panY, cx, cy);
                 m_canvasResizeHandle = hit.itemIndex;
@@ -2390,8 +3552,13 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 SetCapture(m_hWnd);
                 return 0;
             }
-            if (hit.id != UiHitId::None) {
+            if (hit.id != UiHitId::None && hit.id != UiHitId::ShapeHandle) {
                 HandleUiClick(hit, right);
+                if (!right && IsRepeatableHit(hit.id)) {
+                    m_heldSpinId = hit.id;
+                    m_spinRepeatDelayTicks = 5;
+                    SetTimer(m_hWnd, kTimerSpinRepeat, 60, nullptr);
+                }
                 return 0;
             }
 
@@ -2413,9 +3580,15 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_LBUTTONUP:
         case WM_RBUTTONUP:
         case WM_MBUTTONUP: {
+            if (msg == WM_LBUTTONUP && m_heldSpinId != UiHitId::None) {
+                KillTimer(m_hWnd, kTimerSpinRepeat);
+                m_heldSpinId = UiHitId::None;
+            }
             POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             if (m_state.colorPicker.draggingPart > 0) { m_state.colorPicker.draggingPart = 0; ReleaseCapture(); return 0; }
             if (m_state.exportModal.draggingQuality)  { m_state.exportModal.draggingQuality = false; ReleaseCapture(); return 0; }
+            if (m_state.bcDraggingBri)                { m_state.bcDraggingBri = false; ReleaseCapture(); return 0; }
+            if (m_state.bcDraggingCon)                { m_state.bcDraggingCon = false; ReleaseCapture(); return 0; }
             if (m_draggingScrollAxis > 0)             { m_draggingScrollAxis = 0; ReleaseCapture(); return 0; }
             if (m_draggingSliderIdx >= 0)             { m_draggingSliderIdx = -1; ReleaseCapture(); return 0; }
             if (m_isPanning)                          { m_isPanning = false; ReleaseCapture(); return 0; }
@@ -2428,10 +3601,10 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             ScreenToClient(m_hWnd, &pt);
             if (m_state.activeModal != ActiveModal::None) {
+                UiHitBox hit = m_renderer.HitTest(pt);
+                int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
+                int dir = (delta > 0) ? step : -step;
                 if (m_state.activeModal == ActiveModal::Resize) {
-                    UiHitBox hit = m_renderer.HitTest(pt);
-                    int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
-                    int dir = (delta > 0) ? step : -step;
                     if (hit.id == UiHitId::ResizeWBox || hit.id == UiHitId::ResizeWUp || hit.id == UiHitId::ResizeWDown) {
                         StepResizeField(m_state.resizeModal, 1, dir);
                         Invalidate();
@@ -2439,7 +3612,33 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         StepResizeField(m_state.resizeModal, 2, dir);
                         Invalidate();
                     }
+                } else if (m_state.activeModal == ActiveModal::NewCanvas) {
+                    if (hit.id == UiHitId::NewWBox || hit.id == UiHitId::NewWUp || hit.id == UiHitId::NewWDown) {
+                        StepNewField(m_state.newModal, 1, dir);
+                        Invalidate();
+                    } else if (hit.id == UiHitId::NewHBox || hit.id == UiHitId::NewHUp || hit.id == UiHitId::NewHDown) {
+                        StepNewField(m_state.newModal, 2, dir);
+                        Invalidate();
+                    }
+                } else if (m_state.activeModal == ActiveModal::ColorPicker) {
+                    if (hit.id == UiHitId::PickerRBox)      { StepPickerChannel(m_state.colorPicker, 1, dir); Invalidate(); }
+                    else if (hit.id == UiHitId::PickerGBox) { StepPickerChannel(m_state.colorPicker, 2, dir); Invalidate(); }
+                    else if (hit.id == UiHitId::PickerBBox) { StepPickerChannel(m_state.colorPicker, 3, dir); Invalidate(); }
+                    else if (hit.id == UiHitId::PickerABox) { StepPickerChannel(m_state.colorPicker, 4, dir); Invalidate(); }
+                } else if (m_state.activeModal == ActiveModal::Print &&
+                           m_state.printSettings.openDropdown == PrintDropdownState::Printer) {
+                    int total = static_cast<int>(m_state.printSettings.printers.size());
+                    int maxSc = std::max(0, total - 8);
+                    m_state.printSettings.printerScroll = std::clamp(m_state.printSettings.printerScroll - (delta / WHEEL_DELTA) * 2, 0, maxSc);
+                    Invalidate();
                 }
+                return 0;
+            }
+            if (m_state.fontDropdownOpen) {
+                const auto& fams = ToolState::GetSystemFontFamilies(m_renderer.GetDWriteFactory());
+                int maxSc = std::max(0, static_cast<int>(fams.size()) - 10);
+                m_state.fontDropdownScroll = std::clamp(m_state.fontDropdownScroll - (delta / WHEEL_DELTA) * 3, 0, maxSc);
+                Invalidate();
                 return 0;
             }
             if (GetKeyState(VK_CONTROL) & 0x8000) {
@@ -2493,6 +3692,31 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_SYSKEYDOWN: {
+            if (m_state.activeModal == ActiveModal::None && !m_state.fullScreen) {
+                UiHitId mid = UiHitId::None;
+                if (wParam == 'F')      mid = UiHitId::MenuFile;
+                else if (wParam == 'E') mid = UiHitId::MenuEdit;
+                else if (wParam == 'V') mid = UiHitId::MenuView;
+                else if (wParam == 'I') mid = UiHitId::MenuImage;
+                else if (wParam == 'H') mid = UiHitId::MenuHelp;
+                if (mid != UiHitId::None) {
+                    D2D1_RECT_F rc = m_renderer.GetHitRect(mid);
+                    ShowMenuPopup(mid, rc);
+                    return 0;
+                }
+            }
+            break;
+        }
+
+        case WM_SYSCHAR: {
+            wchar_t ch = static_cast<wchar_t>(towupper(static_cast<wchar_t>(wParam)));
+            if (ch == L'F' || ch == L'E' || ch == L'V' || ch == L'I' || ch == L'H') {
+                return 0; // Suppress Windows menu beep for handled Alt mnemonics
+            }
+            break;
+        }
+
         case WM_KEYDOWN: {
             bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -2503,14 +3727,19 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
+            if (wParam == VK_F11) { ToggleFullScreen(); return 0; }
+            if (wParam == VK_F12) { CaptureScreen(); return 0; }
             if (wParam == VK_SPACE && !m_tools.textEditor.active) {
                 m_spaceHeld = true;
                 return 0;
             }
             if (wParam == VK_F1) { OpenHelpModal(); return 0; }
             if (wParam == VK_ESCAPE) {
-                if (m_tools.textEditor.active) m_tools.textEditor.Reset();
-                else if (m_tools.selection.active) CancelFloatingSelection();
+                if (m_state.fontDropdownOpen) { m_state.fontDropdownOpen = false; }
+                else if (m_tools.textEditor.active) { m_tools.textEditor.Reset(); }
+                else if (m_tools.shapePreview.active) { m_tools.shapePreview.Reset(); m_isDrawing = false; m_shapeDragHandle = -1; }
+                else if (m_tools.selection.active) { CancelFloatingSelection(); }
+                else if (m_state.fullScreen) { ToggleFullScreen(); }
                 Invalidate();
                 return 0;
             }
@@ -2570,10 +3799,13 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (ctrl) {
                 switch (wParam) {
                     case 'N': OpenNewModal(); return 0;
-                    case 'O': OpenFileDialog(); return 0;
+                    case 'O': if (shift) InsertImageDialog(); else OpenFileDialog(); return 0;
                     case 'S': SaveDocument(shift); return 0;
                     case 'P': OpenPrintModal(); return 0;
                     case 'R': if (shift) ToggleRulers(); else OpenRecentModal(); return 0;
+                    case 'T': if (shift) TrimTransparentBorders(); return 0;
+                    case 'B': OpenAdjustBCModal(); return 0;
+                    case 'I': HandleMenuCommand(IDM_IMG_INVERT); return 0;
                     case 'Z': if (shift) DoRedo(); else DoUndo(); return 0;
                     case 'Y': DoRedo(); return 0;
                     case 'C': CopySelectionOrCanvas(false); return 0;
@@ -2589,6 +3821,20 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     default: break;
                 }
                 return 0;
+            }
+
+            // Interactive shape keyboard controls (Enter commits, Delete cancels, Arrows nudge)
+            if (m_tools.shapePreview.active && !alt) {
+                float step = shift ? 10.0f : 1.0f;
+                if (wParam == VK_RETURN) { CommitPendingShape(); return 0; }
+                if (wParam == VK_DELETE) { m_tools.shapePreview.Reset(); m_isDrawing = false; m_shapeDragHandle = -1; Invalidate(); return 0; }
+                if (m_tools.shapePreview.interactive) {
+                    ShapePreview orig = m_tools.shapePreview;
+                    if (wParam == VK_LEFT)  { TranslateShape(m_tools.shapePreview, orig, -step, 0.0f); Invalidate(); return 0; }
+                    if (wParam == VK_RIGHT) { TranslateShape(m_tools.shapePreview, orig,  step, 0.0f); Invalidate(); return 0; }
+                    if (wParam == VK_UP)    { TranslateShape(m_tools.shapePreview, orig, 0.0f, -step); Invalidate(); return 0; }
+                    if (wParam == VK_DOWN)  { TranslateShape(m_tools.shapePreview, orig, 0.0f,  step); Invalidate(); return 0; }
+                }
             }
 
             // Selection keyboard controls (Enter commits, Delete clears, Arrows nudge 1px / 10px)
@@ -2624,6 +3870,8 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     case 'O': SelectTool(ToolType::Ellipse); return 0;
                     case 'Y': SelectTool(ToolType::Triangle); return 0;
                     case 'A': SelectTool(ToolType::Arrow); return 0;
+                    case 'C': SelectTool(ToolType::Curve); return 0;
+                    case 'N': SelectTool(ToolType::Polygon); return 0;
                     case 'Z': SelectTool(ToolType::Zoom); return 0;
                     case 'X':
                         std::swap(m_tools.primaryColor, m_tools.secondaryColor);
@@ -2631,6 +3879,7 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                             m_tools.selection.keyColor = m_tools.secondaryColor;
                             m_tools.selection.BumpRevision();
                         }
+                        SyncPendingShapeStyle();
                         Invalidate();
                         return 0;
                     default: break;
@@ -2645,6 +3894,7 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_CLOSE:
             if (!ConfirmDiscardIfModified()) return 0;
+            if (m_state.fullScreen) ToggleFullScreen();
             {
                 WINDOWPLACEMENT wp = { sizeof(wp) };
                 if (GetWindowPlacement(m_hWnd, &wp)) {
@@ -2661,6 +3911,7 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DESTROY:
             KillTimer(m_hWnd, kTimerCaret);
+            KillTimer(m_hWnd, kTimerSpinRepeat);
             PostQuitMessage(0);
             return 0;
 

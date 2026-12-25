@@ -134,6 +134,8 @@ const wchar_t* ToolState::GetToolName(ToolType t) {
         case ToolType::Ellipse:     return L"Ellipse";
         case ToolType::Triangle:    return L"Triangle";
         case ToolType::Arrow:       return L"Arrow";
+        case ToolType::Curve:       return L"Curve";
+        case ToolType::Polygon:     return L"Polygon";
         case ToolType::Zoom:        return L"Zoom";
         default:                    return L"Tool";
     }
@@ -149,4 +151,43 @@ const std::vector<std::wstring>& ToolState::GetFontFamilies() {
         L"Impact"
     };
     return kFonts;
+}
+
+const std::vector<std::wstring>& ToolState::GetSystemFontFamilies(IDWriteFactory* dwrite) {
+    if (!dwrite) return GetFontFamilies();
+    static std::vector<std::wstring> s_sysFonts;
+    static bool s_loaded = false;
+    if (s_loaded) return s_sysFonts.empty() ? GetFontFamilies() : s_sysFonts;
+    s_loaded = true;
+
+    ComPtr<IDWriteFontCollection> coll;
+    if (SUCCEEDED(dwrite->GetSystemFontCollection(&coll, FALSE)) && coll) {
+        UINT32 count = coll->GetFontFamilyCount();
+        s_sysFonts.reserve(count);
+        for (UINT32 i = 0; i < count; ++i) {
+            ComPtr<IDWriteFontFamily> fam;
+            if (FAILED(coll->GetFontFamily(i, &fam)) || !fam) continue;
+            ComPtr<IDWriteLocalizedStrings> names;
+            if (FAILED(fam->GetFamilyNames(&names)) || !names || names->GetCount() == 0) continue;
+            UINT32 idx = 0;
+            BOOL exists = FALSE;
+            if (FAILED(names->FindLocaleName(L"en-us", &idx, &exists)) || !exists) idx = 0;
+            UINT32 len = 0;
+            if (FAILED(names->GetStringLength(idx, &len)) || len == 0) continue;
+            std::wstring name(len + 1, L'\0');
+            if (SUCCEEDED(names->GetString(idx, name.data(), len + 1))) {
+                name.resize(len);
+                if (!name.empty() && name[0] != L'@') {
+                    s_sysFonts.push_back(std::move(name));
+                }
+            }
+        }
+        std::sort(s_sysFonts.begin(), s_sysFonts.end(), [](const std::wstring& a, const std::wstring& b) {
+            return _wcsicmp(a.c_str(), b.c_str()) < 0;
+        });
+        s_sysFonts.erase(std::unique(s_sysFonts.begin(), s_sysFonts.end(), [](const std::wstring& a, const std::wstring& b) {
+            return _wcsicmp(a.c_str(), b.c_str()) == 0;
+        }), s_sysFonts.end());
+    }
+    return s_sysFonts.empty() ? GetFontFamilies() : s_sysFonts;
 }

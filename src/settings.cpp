@@ -1,7 +1,16 @@
 #include "settings.hpp"
 
 namespace {
-    std::wstring GetSettingsDir() {
+    std::wstring GetExeDir() {
+        wchar_t exeBuf[MAX_PATH * 2] = {};
+        DWORD len = GetModuleFileNameW(nullptr, exeBuf, ARRAYSIZE(exeBuf));
+        if (len > 0 && len < ARRAYSIZE(exeBuf)) {
+            return PathUtils::GetParentDir(exeBuf);
+        }
+        return L"";
+    }
+
+    std::wstring GetLocalAppDataSettingsDir() {
         wchar_t localAppData[MAX_PATH] = {};
         DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
         if (len > 0 && len < MAX_PATH) {
@@ -36,8 +45,22 @@ namespace {
     }
 }
 
+bool AppSettings::IsPortableMode() {
+    std::wstring exeDir = GetExeDir();
+    if (exeDir.empty()) return false;
+    return PathUtils::FileExists(exeDir + L"\\settings.ini") ||
+           PathUtils::FileExists(exeDir + L"\\portable.txt");
+}
+
+std::wstring AppSettings::GetActiveSettingsDir() {
+    if (IsPortableMode()) {
+        return GetExeDir();
+    }
+    return GetLocalAppDataSettingsDir();
+}
+
 std::wstring AppSettings::GetSettingsFilePath() {
-    std::wstring dir = GetSettingsDir();
+    std::wstring dir = GetActiveSettingsDir();
     if (dir.empty()) return L"";
     return dir + L"\\settings.ini";
 }
@@ -54,25 +77,29 @@ void AppSettings::AddRecentFile(const std::wstring& path) {
 }
 
 void AppSettings::Load() {
-    std::wstring path = GetSettingsFilePath();
-    if (path.empty()) return;
+    LoadFromFile(GetSettingsFilePath());
+}
+
+bool AppSettings::LoadFromFile(const std::wstring& path) {
+    if (path.empty()) return false;
 
     HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) return;
+    if (hFile == INVALID_HANDLE_VALUE) return false;
 
     LARGE_INTEGER size = {};
     if (!GetFileSizeEx(hFile, &size) || size.QuadPart <= 0 || size.QuadPart > 1024 * 1024) {
         CloseHandle(hFile);
-        return;
+        return false;
     }
 
     std::string data(static_cast<size_t>(size.QuadPart), '\0');
     DWORD readBytes = 0;
     BOOL ok = ReadFile(hFile, data.data(), static_cast<DWORD>(data.size()), &readBytes, nullptr);
     CloseHandle(hFile);
-    if (!ok) return;
+    if (!ok) return false;
 
     recentFiles.clear();
+    recentColors.clear();
     size_t pos = 0;
     while (pos < data.size()) {
         size_t nl = data.find('\n', pos);
@@ -123,14 +150,31 @@ void AppSettings::Load() {
             if (!wp.empty() && recentFiles.size() < kMaxRecentFiles) {
                 recentFiles.push_back(std::move(wp));
             }
+        } else if (key == "recent_color") {
+            if (!val.empty() && recentColors.size() < kMaxRecentColors) {
+                char* endPtr = nullptr;
+                unsigned long parsed = strtoul(val.c_str(), &endPtr, 16);
+                if (endPtr && endPtr != val.c_str()) {
+                    recentColors.push_back(static_cast<uint32_t>(parsed));
+                }
+            }
         }
     }
+    return true;
 }
 
 void AppSettings::Save() const {
-    std::wstring dir = GetSettingsDir();
-    if (dir.empty()) return;
-    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring path = GetSettingsFilePath();
+    if (path.empty()) return;
+    std::wstring dir = PathUtils::GetParentDir(path);
+    if (!dir.empty()) CreateDirectoryW(dir.c_str(), nullptr);
+    SaveToFile(path);
+}
+
+bool AppSettings::SaveToFile(const std::wstring& path) const {
+    if (path.empty()) return false;
+    std::wstring dir = PathUtils::GetParentDir(path);
+    if (!dir.empty()) CreateDirectoryW(dir.c_str(), nullptr);
 
     std::string out;
     out += "[LightPaint]\r\n";
@@ -150,19 +194,23 @@ void AppSettings::Save() const {
     for (const auto& rf : recentFiles) {
         out += "recent=" + WideToUtf8(rf) + "\r\n";
     }
+    for (size_t i = 0; i < recentColors.size() && i < kMaxRecentColors; ++i) {
+        char hexBuf[16] = {};
+        snprintf(hexBuf, sizeof(hexBuf), "%08X", recentColors[i]);
+        out += "recent_color=" + std::string(hexBuf) + "\r\n";
+    }
 
-    std::wstring path = dir + L"\\settings.ini";
     std::wstring tmpPath = path + L".tmp";
     HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) return;
+    if (hFile == INVALID_HANDLE_VALUE) return false;
 
     DWORD written = 0;
     BOOL ok = WriteFile(hFile, out.data(), static_cast<DWORD>(out.size()), &written, nullptr);
     FlushFileBuffers(hFile);
     CloseHandle(hFile);
     if (ok && written == out.size()) {
-        MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-    } else {
-        DeleteFileW(tmpPath.c_str());
+        return MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
     }
+    DeleteFileW(tmpPath.c_str());
+    return false;
 }

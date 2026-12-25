@@ -529,11 +529,12 @@ bool RasterizeShape(ID2D1Factory* d2dFactory, Canvas& canvas, const ShapePreview
                     RECT& outDirtyRect, std::vector<uint32_t>& outBefore, std::vector<uint32_t>& outAfter) {
     if (!d2dFactory || canvas.IsEmpty() || !EnsureWicInitialized()) return false;
 
+    D2D1_RECT_F bnd = preview.GetBounds();
     float pad = std::ceil(preview.strokeWidth) + 24.0f;
-    float minX = std::min(preview.x0, preview.x1) - pad;
-    float minY = std::min(preview.y0, preview.y1) - pad;
-    float maxX = std::max(preview.x0, preview.x1) + pad;
-    float maxY = std::max(preview.y0, preview.y1) + pad;
+    float minX = bnd.left - pad;
+    float minY = bnd.top - pad;
+    float maxX = bnd.right + pad;
+    float maxY = bnd.bottom + pad;
 
     int x0 = std::clamp(static_cast<int>(std::floor(minX)), 0, static_cast<int>(canvas.GetWidth()));
     int y0 = std::clamp(static_cast<int>(std::floor(minY)), 0, static_cast<int>(canvas.GetHeight()));
@@ -642,6 +643,49 @@ bool RasterizeShape(ID2D1Factory* d2dFactory, Canvas& canvas, const ShapePreview
                     }
                 } else {
                     rt->DrawLine(p0, p1, strokeBrush.Get(), sw);
+                }
+            }
+            break;
+        }
+        case ToolType::Curve: {
+            if (strokeBrush) {
+                D2D1_POINT_2F c1 = D2D1::Point2F(preview.cx1 - x0, preview.cy1 - y0);
+                D2D1_POINT_2F c2 = D2D1::Point2F(preview.cx2 - x0, preview.cy2 - y0);
+                ComPtr<ID2D1PathGeometry> geo;
+                if (SUCCEEDED(d2dFactory->CreatePathGeometry(&geo))) {
+                    ComPtr<ID2D1GeometrySink> sink;
+                    if (SUCCEEDED(geo->Open(&sink))) {
+                        sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink->AddBezier(D2D1::BezierSegment(c1, c2, p1));
+                        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                        sink->Close();
+                        rt->DrawGeometry(geo.Get(), strokeBrush.Get(), sw);
+                    }
+                }
+            }
+            break;
+        }
+        case ToolType::Polygon: {
+            if (preview.polyPoints.size() >= 2) {
+                ComPtr<ID2D1PathGeometry> geo;
+                if (SUCCEEDED(d2dFactory->CreatePathGeometry(&geo))) {
+                    ComPtr<ID2D1GeometrySink> sink;
+                    if (SUCCEEDED(geo->Open(&sink))) {
+                        sink->BeginFigure(
+                            D2D1::Point2F(preview.polyPoints[0].x - x0, preview.polyPoints[0].y - y0),
+                            D2D1_FIGURE_BEGIN_FILLED);
+                        for (size_t i = 1; i < preview.polyPoints.size(); ++i) {
+                            sink->AddLine(D2D1::Point2F(preview.polyPoints[i].x - x0, preview.polyPoints[i].y - y0));
+                        }
+                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        sink->Close();
+                        if (doFill && fillBrush && preview.polyPoints.size() >= 3) {
+                            rt->FillGeometry(geo.Get(), fillBrush.Get());
+                        }
+                        if (doStroke && strokeBrush) {
+                            rt->DrawGeometry(geo.Get(), strokeBrush.Get(), sw);
+                        }
+                    }
                 }
             }
             break;

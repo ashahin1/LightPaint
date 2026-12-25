@@ -29,6 +29,7 @@ struct PrintSettings {
     PrintScaleMode scaleMode = PrintScaleMode::FitToPage;
     PrintMarginMode marginMode = PrintMarginMode::Normal;
     int copies = 1;
+    int printerScroll = 0;
     PrintDropdownState openDropdown = PrintDropdownState::None;
 
     static const std::vector<PaperPreset>& GetPaperPresets();

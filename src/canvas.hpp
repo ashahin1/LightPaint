@@ -124,6 +124,10 @@ public:
                         uint32_t color, float diameter, float hardness, float opacity);
     void DrawEraserCurve(float ax, float ay, float cx, float cy, float bx, float by,
                          float diameter, bool round, bool eraseToTransparent, uint32_t bgColor);
+    void DrawColorReplaceSegment(float x0, float y0, float x1, float y1,
+                                 float diameter, bool round, uint32_t targetColor, uint32_t replaceColor, int tolerancePercent);
+    void DrawColorReplaceCurve(float ax, float ay, float cx, float cy, float bx, float by,
+                               float diameter, bool round, uint32_t targetColor, uint32_t replaceColor, int tolerancePercent);
     bool EndStroke(RECT& outDirtyRect, std::vector<uint32_t>& outBefore, std::vector<uint32_t>& outAfter);
     bool IsStrokeActive() const { return m_strokeActive; }
 
@@ -145,12 +149,23 @@ public:
     void FlipHorizontal();
     void FlipVertical();
     void InvertColors();
+    bool TrimTransparent();
+    void ConvertToGrayscale();
+    void AdjustBrightnessContrast(int brightness, int contrast);
+    void PixelateRect(const RECT& rc, int blockSize = 10);
+    void BoxBlurRect(const RECT& rc, int radius = 5);
 
-    // Standalone pixel-buffer transforms (used for floating selections)
+    // Standalone pixel-buffer transforms (used for floating selections & lasso masks)
     static void FlipBufferHorizontal(std::vector<uint32_t>& buf, int w, int h);
     static void FlipBufferVertical(std::vector<uint32_t>& buf, int w, int h);
     static void RotateBuffer90CW(std::vector<uint32_t>& buf, int& w, int& h);
     static void RotateBuffer90CCW(std::vector<uint32_t>& buf, int& w, int& h);
+    static void GrayscaleBuffer(std::vector<uint32_t>& buf);
+    static void BrightnessContrastBuffer(std::vector<uint32_t>& buf, int brightness, int contrast);
+    static void PixelateBuffer(std::vector<uint32_t>& buf, int w, int h, int blockSize = 10);
+    static void BlurBuffer(std::vector<uint32_t>& buf, int w, int h, int radius = 5);
+    static void BuildPolygonMask(int boxX, int boxY, int boxW, int boxH,
+                                 const std::vector<POINT>& poly, std::vector<uint8_t>& outMask);
 
     // Utility: fill a premultiplied buffer for GPU upload
     void ExtractPremultipliedRect(const RECT& rc, std::vector<uint32_t>& out) const;
