@@ -24,7 +24,9 @@ $sources = @(
     "src\history.cpp",
     "src\tools.cpp",
     "src\image_io.cpp",
-    "src\settings.cpp"
+    "src\settings.cpp",
+    "src\cursors.cpp",
+    "src\tab_manager.cpp"
 )
 $libs = @(
     "user32.lib", "kernel32.lib", "gdi32.lib", "shell32.lib", "ole32.lib", "oleaut32.lib",

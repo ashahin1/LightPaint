@@ -45,6 +45,8 @@ public:
     size_t UndoCount() const { return m_undoStack.size(); }
     size_t RedoCount() const { return m_redoStack.size(); }
     size_t TotalMemoryBytes() const { return m_totalBytes; }
+    size_t GetMaxBytes() const { return m_maxBytes; }
+    void SetMaxBytes(size_t maxBytes);
 
     void MarkSaved() { m_savedStateId = m_currentStateId; }
     void MarkUnsaved() { m_savedStateId = UINT64_MAX; }

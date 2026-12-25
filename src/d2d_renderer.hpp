@@ -6,6 +6,7 @@
 #include "image_io.hpp"
 #include "print_controller.hpp"
 #include "settings.hpp"
+#include <unordered_map>
 
 struct ThemeColors {
     bool isDark = true;
@@ -30,7 +31,7 @@ enum class UiHitId : int {
     None = 0,
     // Menu / Quick access
     MenuFile, MenuEdit, MenuView, MenuImage, MenuHelp,
-    QuickNew, QuickOpen, QuickSave, QuickUndo, QuickRedo, QuickPrint, QuickTheme,
+    QuickNew, QuickOpen, QuickSave, QuickUndo, QuickRedo, QuickPrint, QuickTheme, QuickOptions,
     // Tools
     ToolBtn,
     // Context controls (index/value encoded in itemIndex)
@@ -47,6 +48,11 @@ enum class UiHitId : int {
     CtxSizePlus,
     FontDropList,
     FontDropItem,
+    FontDropScroll,
+    // Tab strip
+    TabItem,
+    TabClose,
+    TabAdd,
     // Colors
     ColorSlot1,
     ColorSlot2,
@@ -104,7 +110,16 @@ enum class UiHitId : int {
     // Brightness / Contrast modal
     BcCard, BcClose, BcBriSlider, BcBriMinus, BcBriPlus, BcConSlider, BcConMinus, BcConPlus, BcReset, BcApply,
     // Help modal
-    HelpCard, HelpClose
+    HelpCard, HelpClose, HelpTab,
+    // Options modal
+    OptCard, OptClose, OptTab,
+    OptTheme, OptTabBar, OptGrid, OptRulers,
+    OptCanvasPreset, OptCanvasBg, OptUndoCap,
+    OptPencilAA, OptEyeAuto, OptEraserMode, OptFillTol,
+    OptRegShell, OptUnregShell, OptKeepRecent, OptClearRecent, OptClearColors, OptOpenSettingsDir,
+    OptReset, OptDone,
+    // About modal
+    AboutCard, AboutClose, AboutCopyDiag, AboutOk
 };
 
 struct UiHitBox {
@@ -122,7 +137,9 @@ enum class ActiveModal : int {
     Print,
     Recent,
     AdjustBC,
-    Help
+    Help,
+    Options,
+    About
 };
 
 struct ColorPickerState {
@@ -170,12 +187,21 @@ struct ExportModalState {
     bool encodeValid = false;
 };
 
+struct TabRenderItem {
+    std::wstring title;
+    std::wstring fullPath;
+    bool isModified = false;
+    bool isActive = false;
+};
+
 struct RenderState {
     bool isDark = true;
     ThemeMode themeMode = ThemeMode::System;
     bool canUndo = false;
     bool canRedo = false;
     bool isModified = false;
+    std::vector<TabRenderItem> tabs;
+    int activeTabIdx = 0;
     bool showGrid = false;
     bool showRulers = false;
     bool fullScreen = false;
@@ -207,6 +233,26 @@ struct RenderState {
     ExportModalState exportModal;
     PrintSettings printSettings;
     std::vector<std::wstring> recentFiles;
+
+    // Help / Options / About modal state & synced display snapshots
+    int optionsCategory = 0; // 0 Appearance, 1 Canvas, 2 Tools, 3 System & Data
+    int helpCategory = 0;    // 0 All, 1 Tools & Drawing, 2 Shapes & Selection, 3 View & Zoom, 4 Files & Tabs
+    ULONGLONG aboutCopiedTick = 0;
+    bool alwaysShowTabBar = false;
+    uint32_t defaultCanvasW = 1280;
+    uint32_t defaultCanvasH = 720;
+    bool defaultTransparentBg = false;
+    int undoLimitMb = 128;
+    bool pencilAntiAlias = false;
+    bool eyedropperAutoReturn = true;
+    int defaultEraserMode = 0;
+    int defaultFillTolerance = 12;
+    bool keepRecentHistory = true;
+    size_t recentColorsCount = 0;
+    bool isPortableMode = false;
+    std::wstring settingsDir;
+    std::wstring binarySizeLabel;
+    std::wstring shellFeedback;
 };
 
 struct ScrollBarMetrics {
@@ -228,11 +274,14 @@ public:
 
     ID2D1Factory1* GetD2DFactory() const { return m_d2dFactory.Get(); }
     IDWriteFactory* GetDWriteFactory() const { return m_dwriteFactory.Get(); }
+    const std::wstring& GetGpuAdapterName() const { return m_gpuAdapterName; }
 
     void SyncCanvasBitmap(Canvas& canvas);
     void InvalidateCanvasBitmap() { m_canvasBitmap.Reset(); }
     void SetRulersVisible(bool v) { m_showRulers = v; }
+    void SetTabBarVisible(bool v) { m_showTabBar = v; }
     void SetFullScreen(bool v) { m_fullScreen = v; }
+    D2D1_RECT_F GetFontScrollTrack() const { return m_fontScrollTrack; }
     int MeasureTextHeight(const TextEditorState& ed) const;
     size_t HitTestTextCaret(const TextEditorState& ed, float localX, float localY) const;
 
@@ -253,6 +302,7 @@ public:
 
     float GetMenuBarHeight() const { return 34.0f * m_dpiScale; }
     float GetRibbonHeight() const { return 78.0f * m_dpiScale; }
+    float GetTabBarHeight() const { return m_showTabBar ? (32.0f * m_dpiScale) : 0.0f; }
     float GetStatusBarHeight() const { return 28.0f * m_dpiScale; }
     float GetRulerSize() const { return 20.0f * m_dpiScale; }
 
@@ -288,17 +338,25 @@ private:
     ComPtr<ID2D1Bitmap1> m_colorWheelBitmap;
 
     bool m_showRulers = false;
+    bool m_showTabBar = false;
     bool m_fullScreen = false;
     ScrollBarMetrics m_scrollH;
     ScrollBarMetrics m_scrollV;
+    D2D1_RECT_F m_fontScrollTrack = { 0, 0, 0, 0 };
 
     ComPtr<IDWriteFactory> m_dwriteFactory;
+    ComPtr<IDWriteInlineObject> m_trimmingEllipsis;
+    std::unordered_map<std::wstring, ComPtr<IDWriteTextFormat>> m_fontSpecimenCache;
     ComPtr<IDWriteTextFormat> m_fmtUi;
     ComPtr<IDWriteTextFormat> m_fmtSmall;
     ComPtr<IDWriteTextFormat> m_fmtBold;
     ComPtr<IDWriteTextFormat> m_fmtTitle;
+    ComPtr<IDWriteTextFormat> m_fmtAboutTitle;
+    ComPtr<IDWriteTextFormat> m_fmtSectionHeader;
     ComPtr<IDWriteTextFormat> m_fmtMono;
+    ComPtr<IDWriteTextFormat> m_fmtMonoBold;
     ComPtr<IDWriteTextFormat> m_fmtCenter;
+    std::wstring m_gpuAdapterName = L"Hardware Direct3D 11";
 
     ComPtr<ID2D1SolidColorBrush> m_brush;
     ComPtr<ID2D1StrokeStyle> m_dashedStyle;
@@ -322,10 +380,12 @@ private:
                      DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING);
     void DrawSlider(D2D1_RECT_F trackRc, float t, const ThemeColors& th);
     void DrawToolIcon(ToolType t, D2D1_RECT_F rc, const D2D1_COLOR_F& col);
+    void DrawQuickActionIcon(int kind, D2D1_RECT_F rc, const D2D1_COLOR_F& col, bool showModifiedDot = false);
     void DrawShapeGeometry(const ShapePreview& p, float offX, float offY, float zoom);
 
     void RenderMenuBar(const RenderState& state, const ThemeColors& th);
     void RenderRibbon(const Canvas& canvas, const ToolState& tools, const RenderState& state, const ThemeColors& th);
+    void RenderTabBar(const RenderState& state, const ThemeColors& th);
     void RenderFontDropdown(const ToolState& tools, const RenderState& state, const ThemeColors& th);
     void RenderViewport(Canvas& canvas, const ToolState& tools, const RenderState& state, const ThemeColors& th);
     void RenderRulers(const Canvas& canvas, const RenderState& state, const ThemeColors& th);
@@ -341,4 +401,6 @@ private:
     void RenderRecentModal(const RenderState& state, const ThemeColors& th);
     void RenderAdjustBCModal(const RenderState& state, const ThemeColors& th);
     void RenderHelpModal(const RenderState& state, const ThemeColors& th);
+    void RenderOptionsModal(const RenderState& state, const ThemeColors& th);
+    void RenderAboutModal(const RenderState& state, const ThemeColors& th);
 };

@@ -8,6 +8,8 @@
 #include "settings.hpp"
 #include "image_io.hpp"
 #include "print_controller.hpp"
+#include "cursors.hpp"
+#include "tab_manager.hpp"
 
 class AppWindow {
 public:
@@ -28,6 +30,8 @@ private:
 
     HWND m_hWnd = nullptr;
     D2DRenderer m_renderer;
+    ToolCursorManager m_cursors;
+    TabManager m_tabs;
     Canvas m_canvas;
     HistoryManager m_history;
     ToolState m_tools;
@@ -37,6 +41,8 @@ private:
     std::wstring m_currentPath;
     bool m_canSaveDirectly = false;
     ExportFormat m_currentSaveFormat = ExportFormat::Png;
+    bool m_activeUntouchedBlank = true;
+    std::wstring m_activeUntitledName = L"Untitled";
 
     // Input drag tracking
     bool m_trackingMouseLeave = false;
@@ -58,6 +64,7 @@ private:
     bool m_strokeMoved = false;
 
     int m_draggingSliderIdx = -1; // -1 none, 0..2 ctx slider, 10 status zoom slider
+    bool m_draggingFontScroll = false;
     UiHitId m_heldSpinId = UiHitId::None;
     int m_spinRepeatDelayTicks = 0;
 
@@ -103,8 +110,21 @@ private:
     void ResetViewFit();
     void SetZoomCentered(float newZoom, POINT anchorPt);
 
+    // Multi-tab lifecycle
+    void SyncActiveTabMetadata();
+    void SyncActiveTabToStorage();
+    void LoadActiveTabFromStorage();
+    void SyncTabRenderList();
+    void CreateNewTab(uint32_t w, uint32_t h, bool transparentBg, bool markUntouched = false);
+    void SwitchToTab(int idx);
+    bool CloseTab(int idx);
+    void CloseOtherTabs(int keepIdx);
+    void CloseTabsToRight(int idx);
+    void DuplicateTab(int idx);
+    void ShowTabContextMenu(int tabIdx, POINT clientPt);
+
     // Document operations
-    void NewDocument(uint32_t w, uint32_t h, bool transparentBg);
+    void NewDocument(uint32_t w, uint32_t h, bool transparentBg, bool markUntouched = false);
     void NewFromClipboard();
     void CaptureScreen();
     void OpenFileDialog();
@@ -157,6 +177,11 @@ private:
     void OpenRecentModal();
     void OpenAdjustBCModal();
     void OpenHelpModal();
+    void OpenOptionsModal();
+    void OpenAboutModal();
+    void SyncOptionsRenderState();
+    void ApplyUndoLimitToAllTabs();
+    void CopyAboutDiagnostics();
     void CloseModal();
 
     void UpdateColorPickerFromPoint(POINT pt, int part);
@@ -166,8 +191,10 @@ private:
     void UpdateAdjustBCPreview();
     void UpdateAdjustBCSlider(POINT pt, bool isContrast);
     void UpdateScrollFromPoint(POINT pt, int axis);
+    void UpdateFontDropdownScrollFromPoint(POINT pt);
     bool TriggerRepeatableButton(UiHitId id);
     void ClampPan();
+    void RefreshCursorNow();
     bool HandleSetCursor();
 
     // Menus

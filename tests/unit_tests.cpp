@@ -4,6 +4,8 @@
 #include "image_io.hpp"
 #include "tools.hpp"
 #include "settings.hpp"
+#include "cursors.hpp"
+#include "tab_manager.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -453,6 +455,129 @@ static void TestStage6V12Features() {
     DeleteFileW(iniPath.c_str());
 }
 
+static void TestStage7V13Features() {
+    // 1. Filtered system font entries exclude OS icon/symbol fonts
+    ComPtr<IDWriteFactory> dw;
+    if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                      reinterpret_cast<IUnknown**>(dw.GetAddressOf())))) {
+        const auto& entries = ToolState::GetSystemFontEntries(dw.Get());
+        CHECK(entries.size() >= 10, "GetSystemFontEntries returns installed text fonts");
+        bool hasSegoeUi = false;
+        bool hasBlockedSymbol = false;
+        for (const auto& e : entries) {
+            if (_wcsicmp(e.name.c_str(), L"Segoe UI") == 0) {
+                hasSegoeUi = true;
+                CHECK(e.hasLatinPreview, "Segoe UI has Latin preview");
+            }
+            if (_wcsicmp(e.name.c_str(), L"Segoe MDL2 Assets") == 0 ||
+                _wcsicmp(e.name.c_str(), L"Segoe Fluent Icons") == 0 ||
+                _wcsicmp(e.name.c_str(), L"Marlett") == 0 ||
+                _wcsicmp(e.name.c_str(), L"Wingdings") == 0 ||
+                _wcsicmp(e.name.c_str(), L"Webdings") == 0 ||
+                _wcsicmp(e.name.c_str(), L"Symbol") == 0) {
+                hasBlockedSymbol = true;
+            }
+        }
+        CHECK(hasSegoeUi, "Filtered font list contains Segoe UI");
+        CHECK(!hasBlockedSymbol, "Filtered font list excludes symbol/icon-only fonts");
+    }
+
+    // 2. DPI-aware vector tool cursor creation & cleanup
+    ComPtr<ID2D1Factory1> d2dFactory;
+    D2D1_FACTORY_OPTIONS fo = {};
+    if (SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &fo,
+                                    reinterpret_cast<void**>(d2dFactory.GetAddressOf())))) {
+        ToolCursorManager cm;
+        CHECK(cm.Initialize(d2dFactory.Get(), 1.0f), "ToolCursorManager initializes at 100% DPI");
+        HCURSOR crossFallback = LoadCursorW(nullptr, IDC_CROSS);
+        for (int i = 0; i < static_cast<int>(ToolCursorKind::Count); ++i) {
+            HCURSOR hCur = cm.Get(static_cast<ToolCursorKind>(i));
+            CHECK(hCur != nullptr, "ToolCursorManager returns non-null cursor handle");
+            CHECK(hCur != crossFallback, "ToolCursorManager creates custom vector cursor (not fallback)");
+        }
+        cm.UpdateDpi(1.5f);
+        CHECK(cm.Get(ToolCursorKind::FillBucket) != nullptr, "FillBucket cursor valid after 150% DPI rebuild");
+        cm.Destroy();
+    }
+
+    // 3. Multi-document TabManager lifecycle
+    TabManager tm;
+    CHECK(tm.Count() == 0 && !tm.ShouldShowTabBar(), "Empty TabManager hides tab bar");
+    CHECK(tm.NextUntitledName() == L"Untitled", "First untitled tab name");
+    CHECK(tm.NextUntitledName() == L"Untitled 2", "Second untitled tab name");
+
+    auto t1 = std::make_unique<CanvasTab>();
+    t1->filePath = L"C:\\Images\\PhotoOne.png";
+    int idx1 = tm.AddTab(std::move(t1));
+    CHECK(idx1 == 0 && tm.Count() == 1 && !tm.ShouldShowTabBar(), "Single tab keeps tab bar hidden");
+
+    auto t2 = std::make_unique<CanvasTab>();
+    t2->filePath = L"C:\\Images\\PhotoTwo.webp";
+    int idx2 = tm.AddTab(std::move(t2));
+    CHECK(idx2 == 1 && tm.Count() == 2 && tm.ShouldShowTabBar(), "Two tabs show tab bar");
+
+    CHECK(tm.FindTabByPath(L"c:\\images\\photoone.png") == 0, "FindTabByPath matches case-insensitively");
+    CHECK(tm.FindTabByPath(L"C:\\Images\\Missing.png") == -1, "FindTabByPath returns -1 for missing");
+
+    tm.SetActiveIndex(0);
+    CHECK(tm.NextIndex() == 1 && tm.PrevIndex() == 1, "NextIndex/PrevIndex wrap on 2 tabs");
+
+    auto t3 = std::make_unique<CanvasTab>();
+    t3->untitledName = L"Untitled 3";
+    tm.AddTab(std::move(t3));
+    tm.SetActiveIndex(2);
+    CHECK(tm.NextIndex() == 0 && tm.PrevIndex() == 1, "NextIndex/PrevIndex wrap on 3 tabs");
+
+    int afterRem = tm.RemoveTab(1);
+    CHECK(afterRem == 1 && tm.Count() == 2, "RemoveTab adjusts active index downward");
+    CHECK(tm.GetActive()->GetDisplayTitle() == L"Untitled 3", "Active tab remains Untitled 3 after removing neighbor");
+
+    tm.RemoveTab(1);
+    CHECK(tm.Count() == 1 && !tm.ShouldShowTabBar(), "Closing back to 1 tab auto-hides tab bar");
+
+    // 4. New Options settings INI round-trip, keepRecentHistory guard, and ResetToDefaults
+    std::wstring optIniPath = L"bin\\obj_test\\unit_test_options.ini";
+    AppSettings optOut;
+    optOut.themeMode = ThemeMode::Light;
+    optOut.alwaysShowTabBar = true;
+    optOut.defaultEraserMode = 1;
+    optOut.defaultFillTolerance = 25;
+    optOut.undoLimitMb = 256;
+    optOut.keepRecentHistory = false;
+    optOut.AddRecentFile(L"C:\\should\\not\\be\\added.png");
+    CHECK(optOut.recentFiles.empty(), "AddRecentFile respects keepRecentHistory=false");
+    CHECK(optOut.SaveToFile(optIniPath), "Options settings SaveToFile succeeds");
+
+    AppSettings optIn;
+    CHECK(optIn.LoadFromFile(optIniPath), "Options settings LoadFromFile succeeds");
+    CHECK(optIn.alwaysShowTabBar == true, "Options round-trip alwaysShowTabBar");
+    CHECK(optIn.defaultEraserMode == 1, "Options round-trip defaultEraserMode");
+    CHECK(optIn.defaultFillTolerance == 25, "Options round-trip defaultFillTolerance");
+    CHECK(optIn.undoLimitMb == 256, "Options round-trip undoLimitMb");
+    CHECK(optIn.keepRecentHistory == false, "Options round-trip keepRecentHistory");
+    DeleteFileW(optIniPath.c_str());
+
+    optIn.ResetToDefaults();
+    CHECK(optIn.themeMode == ThemeMode::System && !optIn.alwaysShowTabBar &&
+          optIn.defaultEraserMode == 0 && optIn.defaultFillTolerance == 12 &&
+          optIn.undoLimitMb == 128 && optIn.keepRecentHistory,
+          "AppSettings::ResetToDefaults restores defaults");
+
+    // 5. HistoryManager::SetMaxBytes live budget trimming
+    HistoryManager hm(128ull * 1024 * 1024);
+    constexpr uint32_t hw = 1024, hh = 512; // 2 MB per snapshot, 4 MB per PushFull entry
+    for (int i = 0; i < 6; ++i) {
+        std::vector<uint32_t> bef(hw * hh, static_cast<uint32_t>(i));
+        std::vector<uint32_t> aft(hw * hh, static_cast<uint32_t>(i + 1));
+        hm.PushFull(hw, hh, std::move(bef), hw, hh, std::move(aft));
+    }
+    size_t beforeTrim = hm.TotalMemoryBytes();
+    CHECK(beforeTrim > 20ull * 1024 * 1024, "HistoryManager accumulates >20MB before cap tightening");
+    hm.SetMaxBytes(16ull * 1024 * 1024);
+    CHECK(hm.GetMaxBytes() == 16ull * 1024 * 1024, "HistoryManager::GetMaxBytes reports tightened limit");
+    CHECK(hm.TotalMemoryBytes() <= 16ull * 1024 * 1024, "HistoryManager::SetMaxBytes trims immediately");
+}
+
 int main() {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(hr)) {
@@ -467,6 +592,7 @@ int main() {
     TestStage2Upgrades();
     TestStage5Upgrades();
     TestStage6V12Features();
+    TestStage7V13Features();
 
     CoUninitialize();
 

@@ -18,6 +18,11 @@ void HistoryManager::EnforceBudget() {
     }
 }
 
+void HistoryManager::SetMaxBytes(size_t maxBytes) {
+    m_maxBytes = std::max<size_t>(maxBytes, 16ull * 1024 * 1024);
+    EnforceBudget();
+}
+
 void HistoryManager::PushPatch(const RECT& rect, std::vector<uint32_t>&& before, std::vector<uint32_t>&& after) {
     if (rect.left >= rect.right || rect.top >= rect.bottom) return;
     if (before.empty() || before.size() != after.size()) return;

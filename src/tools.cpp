@@ -153,17 +153,45 @@ const std::vector<std::wstring>& ToolState::GetFontFamilies() {
     return kFonts;
 }
 
-const std::vector<std::wstring>& ToolState::GetSystemFontFamilies(IDWriteFactory* dwrite) {
-    if (!dwrite) return GetFontFamilies();
-    static std::vector<std::wstring> s_sysFonts;
+namespace {
+    bool IsBlockedSymbolFont(const std::wstring& name) {
+        static const wchar_t* const kBlocked[] = {
+            L"Segoe Fluent Icons",
+            L"Segoe MDL2 Assets",
+            L"HoloLens MDL2 Assets",
+            L"Marlett",
+            L"MT Extra",
+            L"Symbol",
+            L"Webdings",
+            L"Wingdings",
+            L"Wingdings 2",
+            L"Wingdings 3"
+        };
+        for (const wchar_t* b : kBlocked) {
+            if (_wcsicmp(name.c_str(), b) == 0) return true;
+        }
+        return false;
+    }
+}
+
+const std::vector<SystemFontEntry>& ToolState::GetSystemFontEntries(IDWriteFactory* dwrite) {
+    static std::vector<SystemFontEntry> s_entries;
+    static std::vector<SystemFontEntry> s_fallback;
     static bool s_loaded = false;
-    if (s_loaded) return s_sysFonts.empty() ? GetFontFamilies() : s_sysFonts;
+
+    if (s_fallback.empty()) {
+        for (const auto& f : GetFontFamilies()) {
+            s_fallback.push_back(SystemFontEntry{ f, true });
+        }
+    }
+    if (!dwrite) return s_fallback;
+    if (s_loaded) return s_entries.empty() ? s_fallback : s_entries;
     s_loaded = true;
 
     ComPtr<IDWriteFontCollection> coll;
     if (SUCCEEDED(dwrite->GetSystemFontCollection(&coll, FALSE)) && coll) {
         UINT32 count = coll->GetFontFamilyCount();
-        s_sysFonts.reserve(count);
+        s_entries.reserve(count);
         for (UINT32 i = 0; i < count; ++i) {
             ComPtr<IDWriteFontFamily> fam;
             if (FAILED(coll->GetFontFamily(i, &fam)) || !fam) continue;
@@ -177,17 +205,44 @@ const std::vector<std::wstring>& ToolState::GetSystemFontFamilies(IDWriteFactory
             std::wstring name(len + 1, L'\0');
             if (SUCCEEDED(names->GetString(idx, name.data(), len + 1))) {
                 name.resize(len);
-                if (!name.empty() && name[0] != L'@') {
-                    s_sysFonts.push_back(std::move(name));
+                if (name.empty() || name[0] == L'@' || IsBlockedSymbolFont(name)) continue;
+
+                bool hasLatin = true;
+                ComPtr<IDWriteFont> font;
+                if (SUCCEEDED(fam->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL,
+                                                        DWRITE_FONT_STRETCH_NORMAL,
+                                                        DWRITE_FONT_STYLE_NORMAL, &font)) && font) {
+                    if (font->IsSymbolFont()) continue;
+                    BOOL hasA = FALSE, hasa = FALSE;
+                    font->HasCharacter(L'A', &hasA);
+                    font->HasCharacter(L'a', &hasa);
+                    hasLatin = (hasA != FALSE && hasa != FALSE);
                 }
+
+                s_entries.push_back(SystemFontEntry{ std::move(name), hasLatin });
             }
         }
-        std::sort(s_sysFonts.begin(), s_sysFonts.end(), [](const std::wstring& a, const std::wstring& b) {
-            return _wcsicmp(a.c_str(), b.c_str()) < 0;
+        std::sort(s_entries.begin(), s_entries.end(), [](const SystemFontEntry& a, const SystemFontEntry& b) {
+            return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
         });
-        s_sysFonts.erase(std::unique(s_sysFonts.begin(), s_sysFonts.end(), [](const std::wstring& a, const std::wstring& b) {
-            return _wcsicmp(a.c_str(), b.c_str()) == 0;
-        }), s_sysFonts.end());
+        s_entries.erase(std::unique(s_entries.begin(), s_entries.end(), [](const SystemFontEntry& a, const SystemFontEntry& b) {
+            return _wcsicmp(a.name.c_str(), b.name.c_str()) == 0;
+        }), s_entries.end());
+    }
+    return s_entries.empty() ? s_fallback : s_entries;
+}
+
+const std::vector<std::wstring>& ToolState::GetSystemFontFamilies(IDWriteFactory* dwrite) {
+    if (!dwrite) return GetFontFamilies();
+    static std::vector<std::wstring> s_sysFonts;
+    static bool s_loaded = false;
+    if (s_loaded) return s_sysFonts.empty() ? GetFontFamilies() : s_sysFonts;
+    s_loaded = true;
+
+    const auto& entries = GetSystemFontEntries(dwrite);
+    s_sysFonts.reserve(entries.size());
+    for (const auto& e : entries) {
+        s_sysFonts.push_back(e.name);
     }
     return s_sysFonts.empty() ? GetFontFamilies() : s_sysFonts;
 }

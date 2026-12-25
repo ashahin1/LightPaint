@@ -17,6 +17,11 @@ struct AppSettings {
     bool showRulers = false;
     bool pencilAntiAlias = false;
     bool eyedropperAutoReturn = true;
+    bool alwaysShowTabBar = false;
+    int defaultEraserMode = 0; // 0 = Alpha=0 Transparent, 1 = Color 2
+    int defaultFillTolerance = 12; // 0..100
+    int undoLimitMb = 128; // 32..512
+    bool keepRecentHistory = true;
     std::vector<std::wstring> recentFiles;
     std::vector<uint32_t> recentColors;
 
@@ -30,6 +35,7 @@ struct AppSettings {
     static constexpr size_t kMaxRecentColors = 6;
 
     void AddRecentFile(const std::wstring& path);
+    void ResetToDefaults();
     void Load();
     void Save() const;
     bool LoadFromFile(const std::wstring& filePath);

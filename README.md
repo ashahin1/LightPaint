@@ -6,9 +6,11 @@ No AI bloat. No Microsoft account requirements. No third-party runtime DLLs.
 
 ---
 
-## Features (v1.2)
+## Features (v1.3)
 
-* **Modern Windows 10/11 UI & Full-Screen Mode (`F11`):** Flat Direct2D 1.1 + DirectWrite interface with crisp `24×24` vector tool icons, 3D Fluent app icon, hover tooltips, responsive 16-tool ribbon layout, auto-hiding viewport scrollbars, optional pixel **Rulers**, dynamic Win32 cursors, `PerMonitorV2` High-DPI scaling, borderless **Full-Screen** canvas mode, `Alt+F/E/V/I/H` menu mnemonics, and system-synced **Dark / Light / Auto** theme.
+* **Modern Windows 10/11 UI & Full-Screen Mode (`F11`):** Flat Direct2D 1.1 + DirectWrite interface using `Segoe UI Variable Text` (with automatic `Segoe UI` fallback), ellipsis trimming, crisp `24×24` vector tool icons, recessed **Icon Quick Access Toolbar** (`New / Open / Save / Undo / Redo` with amber modified dot), borderless ghost vector icons for **Print**, smart **Theme** (`Auto / Light / Dark`), and **Options (`Ctrl+,`)**, **DPI-aware custom vector mouse cursors** for every tool, 3D Fluent app icon, hover tooltips, responsive 16-tool ribbon layout, auto-hiding viewport scrollbars, optional pixel **Rulers**, `PerMonitorV2` High-DPI scaling, borderless **Full-Screen** canvas mode, categorized **Shortcuts overlay (`F1`)**, hardware-diagnostics **About dialog** (`Copy Diagnostics`), and `Alt+F/E/V/I/H` menu mnemonics.
+* **Options & Preferences Dialog (`Ctrl+,`):** 4-tab Direct2D settings panel (`Appearance`, `Canvas`, `Tools`, `System & Data`) with instant live-apply and automatic INI persistence for theme, tab bar visibility (`Auto-Hide` / `Always`), grid, rulers, default canvas size/background, per-tab undo memory cap (`64 / 128 / 256 MB`), pencil AA, eyedropper auto-return, default eraser mode, flood fill tolerance, Explorer `"Open with"` registration, recent history controls, and settings folder shortcut.
+* **Multi-Document Tabs (`Ctrl+T` / `Ctrl+W`):** Work on multiple images side-by-side with independent `Canvas` and `HistoryManager` stacks (`128 MB` per tab). Smart auto-hiding tab strip sits directly below the ribbon (appears at 2+ tabs), with amber modified dots, vector `×` close buttons, middle-click close, right-click menu (`Duplicate Tab`, `Close Others`, `Close Tabs to the Right`, `Copy File Path`, `Open Containing Folder`), and automatic new-tab opening for `Open`, drag-and-drop, clipboard paste, and screen capture.
 * **True Portable Mode:** Automatically runs in portable mode when `settings.ini` or `portable.txt` is placed next to `LightPaint.exe` (falls back to `%LOCALAPPDATA%\LightPaint\settings.ini`), persisting window placement, defaults, recent files, and recent custom colors.
 * **Single Canvas with Full Alpha Transparency:** Straight-BGRA8 CPU pixel buffer synced incrementally to a GPU Direct2D bitmap over a cached checkerboard transparency backdrop, with live `#RRGGBBAA` pixel inspection and shape/resize dimensions in the status bar.
 * **16 Drawing & Editing Tools:**
@@ -18,7 +20,7 @@ No AI bloat. No Microsoft account requirements. No third-party runtime DLLs.
   * **Fill (Bucket)** (alpha-aware scanline flood fill with tolerance)
   * **Color Picker (Eyedropper)** (floating **9×9 pixel magnifier loupe** with `#RRGGBBAA` readout, samples RGBA into Color 1/2, persists Recent Colors, optional Auto-Return)
   * **8 Vector Shapes with Post-Draw Interactive Handles** (**Line**, **Rectangle**, **Rounded Rectangle**, **Ellipse**, **Triangle**, **Arrow**, **3-Stage Cubic Bezier Curve**, and **Multi-Vertex Polygon** — remain editable after release with resize/move/endpoint/control-point handles, live color/stroke/fill/AA restyling, arrow-key nudging, `Enter` to commit, `Esc` to cancel)
-  * **Text Tool** (movable/resizable DirectWrite box with click-to-place caret hit-testing, auto-grow height, scrollable **full Windows system font picker** rendered in each font's own typeface, size, Bold, Italic, Underline, alpha)
+  * **Text Tool** (movable/resizable DirectWrite box with click-to-place caret hit-testing, auto-grow height, scrollable **filtered Windows system font picker** with uniform names + live `Aa` previews, draggable scrollbar, and type-to-jump, size, Bold, Italic, Underline, alpha)
   * **Rectangle & Free-Form Lasso Selection** (`[Rect | Lasso]` toggle, **`Ctrl+Drag` instant selection cloning**, un-lifted marquee resize, floating move & `Shift` aspect-locked scale, single-step Undo & clean `Esc` cancel, arrow-key 1 px / 10 px nudging, right-click context menu with Flip H/V, Rotate 90°, Crop, Delete, and selection filters)
   * **RGBA / Hex Color Picker** popover (HSV Rainbow Wheel ribbon button, editable `#RRGGBBAA` hex + individual **R / G / B / A** numeric boxes with `Tab`/arrow/wheel stepping and `Ctrl+C`/`Ctrl+V` hex copy/paste) + 20-color palette + 6 persistent **Recent Custom Colors** + Color 1 / Color 2 swap
 * **Image Operations, Filters & Screen Capture:**
@@ -41,7 +43,9 @@ No AI bloat. No Microsoft account requirements. No third-party runtime DLLs.
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Ctrl+N` / `Ctrl+O` | New Canvas / Open Image (incl. WebP) |
+| `Ctrl+N` / `Ctrl+O` | New Canvas / Open Image (new tab if active tab is modified) |
+| `Ctrl+T` / `Ctrl+W` | New Blank Tab / Close Current Tab (or Middle-Click Tab) |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous Tab (also `Ctrl+PageDown` / `Ctrl+PageUp`) |
 | `Ctrl+Shift+O` / `Shift+Drop` | Insert Image File as Floating Layer |
 | `Ctrl+Shift+V` / `F12` | New Canvas from Clipboard / Capture Desktop Screen |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As & Export Modal |
@@ -66,7 +70,8 @@ No AI bloat. No Microsoft account requirements. No third-party runtime DLLs.
 | `Ctrl+0` / `Ctrl+1` | Fit to Window / 100% Actual Size |
 | `Space+Drag` / Middle Drag | Pan Canvas |
 | `Ctrl+Enter` / `Enter` / `Esc` | Commit Text / Commit Shape or Selection / Cancel |
-| `F1` | Toggle Keyboard Shortcuts Overlay |
+| `Ctrl+,` | Open Options & Preferences Dialog |
+| `F1` | Open Categorized Keyboard Shortcuts Overlay |
 
 ---
 

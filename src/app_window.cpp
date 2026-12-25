@@ -16,6 +16,7 @@ namespace {
     // Popup menu command IDs
     enum MenuCmd : UINT {
         IDM_FILE_NEW = 1001,
+        IDM_FILE_NEW_TAB,
         IDM_FILE_NEW_CLIP,
         IDM_FILE_CAPTURE,
         IDM_FILE_OPEN,
@@ -23,6 +24,7 @@ namespace {
         IDM_FILE_RECENT,
         IDM_FILE_SAVE,
         IDM_FILE_SAVEAS,
+        IDM_FILE_CLOSE_TAB,
         IDM_FILE_WALLPAPER,
         IDM_FILE_PRINT,
         IDM_FILE_EXIT,
@@ -34,6 +36,7 @@ namespace {
         IDM_EDIT_PASTE,
         IDM_EDIT_SELECTALL,
         IDM_EDIT_DELETE,
+        IDM_EDIT_OPTIONS,
 
         IDM_VIEW_ZOOMIN = 1201,
         IDM_VIEW_ZOOMOUT,
@@ -66,6 +69,13 @@ namespace {
         IDM_SEL_FLIPV,
         IDM_SEL_ROT90,
         IDM_SEL_ROT270,
+
+        IDM_TAB_DUPLICATE = 1381,
+        IDM_TAB_CLOSE,
+        IDM_TAB_CLOSE_OTHERS,
+        IDM_TAB_CLOSE_RIGHT,
+        IDM_TAB_COPY_PATH,
+        IDM_TAB_OPEN_FOLDER,
 
         IDM_HELP_SHORTCUTS = 1401,
         IDM_HELP_REGISTER,
@@ -323,16 +333,35 @@ bool AppWindow::Create(int nCmdShow, const std::wstring& initialFile) {
         MessageBoxW(m_hWnd, L"Failed to initialize Direct2D / Direct3D 11 renderer.", L"LightPaint", MB_OK | MB_ICONERROR);
         return false;
     }
+    m_cursors.Initialize(m_renderer.GetD2DFactory(), m_renderer.GetDpiScale());
     m_renderer.SetRulersVisible(m_state.showRulers);
+
+    // Apply loaded tool & history defaults
+    m_tools.eraserMode = (m_settings.defaultEraserMode == 0) ? EraserMode::Transparent : EraserMode::SecondaryColor;
+    m_tools.fillTolerance = std::clamp(m_settings.defaultFillTolerance, 0, 100);
+    ApplyUndoLimitToAllTabs();
+
+    // Compute standalone binary footprint label once for About diagnostics
+    {
+        wchar_t exePath[MAX_PATH * 2] = {};
+        DWORD len = GetModuleFileNameW(nullptr, exePath, ARRAYSIZE(exePath));
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        if (len > 0 && len < ARRAYSIZE(exePath) && GetFileAttributesExW(exePath, GetFileExInfoStandard, &fad)) {
+            ULONGLONG bytes = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+            wchar_t szBuf[64] = {};
+            wsprintfW(szBuf, L"~%u KB Standalone", static_cast<unsigned>((bytes + 512) / 1024));
+            m_state.binarySizeLabel = szBuf;
+        }
+    }
+    SyncOptionsRenderState();
 
     ApplyTheme();
 
+    // Seed the initial tab
+    CreateNewTab(m_settings.defaultCanvasWidth, m_settings.defaultCanvasHeight, m_settings.defaultTransparentBg, true);
+
     if (!initialFile.empty() && PathUtils::FileExists(initialFile)) {
-        if (!LoadFile(initialFile)) {
-            NewDocument(m_settings.defaultCanvasWidth, m_settings.defaultCanvasHeight, m_settings.defaultTransparentBg);
-        }
-    } else {
-        NewDocument(m_settings.defaultCanvasWidth, m_settings.defaultCanvasHeight, m_settings.defaultTransparentBg);
+        LoadFile(initialFile);
     }
 
     SetTimer(m_hWnd, kTimerCaret, 530, nullptr);
@@ -347,9 +376,251 @@ void AppWindow::Invalidate() {
 
 void AppWindow::UpdateTitle() {
     if (!m_hWnd) return;
-    std::wstring name = m_currentPath.empty() ? L"Untitled" : PathUtils::GetFileName(m_currentPath);
+    std::wstring name = m_currentPath.empty() ? m_activeUntitledName : PathUtils::GetFileName(m_currentPath);
     std::wstring title = name + (m_state.isModified ? L"*" : L"") + L" - LightPaint";
     SetWindowTextW(m_hWnd, title.c_str());
+}
+
+void AppWindow::SyncActiveTabMetadata() {
+    CanvasTab* tab = m_tabs.GetActive();
+    if (!tab) return;
+    tab->filePath = m_currentPath;
+    tab->untitledName = m_activeUntitledName;
+    tab->canSaveDirectly = m_canSaveDirectly;
+    tab->saveFormat = m_currentSaveFormat;
+    tab->sourceFormatIsWebp = m_state.sourceFormatIsWebp;
+    tab->isModified = m_state.isModified;
+    tab->untouchedBlank = m_activeUntouchedBlank;
+    tab->zoom = m_state.zoom;
+    tab->panX = m_state.panX;
+    tab->panY = m_state.panY;
+    tab->viewInitialized = true;
+}
+
+void AppWindow::SyncActiveTabToStorage() {
+    CanvasTab* tab = m_tabs.GetActive();
+    if (!tab) return;
+    SyncActiveTabMetadata();
+    std::swap(tab->canvas, m_canvas);
+    std::swap(tab->history, m_history);
+}
+
+void AppWindow::LoadActiveTabFromStorage() {
+    CanvasTab* tab = m_tabs.GetActive();
+    if (!tab) return;
+    std::swap(m_canvas, tab->canvas);
+    std::swap(m_history, tab->history);
+    m_currentPath = tab->filePath;
+    m_activeUntitledName = tab->untitledName;
+    m_canSaveDirectly = tab->canSaveDirectly;
+    m_currentSaveFormat = tab->saveFormat;
+    m_state.sourceFormatIsWebp = tab->sourceFormatIsWebp;
+    m_state.isModified = tab->isModified;
+    m_activeUntouchedBlank = tab->untouchedBlank;
+    m_state.canUndo = m_history.CanUndo();
+    m_state.canRedo = m_history.CanRedo();
+    m_renderer.SetTabBarVisible(m_settings.alwaysShowTabBar || m_tabs.ShouldShowTabBar());
+    m_renderer.InvalidateCanvasBitmap();
+    if (!tab->viewInitialized) {
+        ResetViewFit();
+        tab->viewInitialized = true;
+        tab->zoom = m_state.zoom;
+        tab->panX = m_state.panX;
+        tab->panY = m_state.panY;
+    } else {
+        m_state.zoom = tab->zoom;
+        m_state.panX = tab->panX;
+        m_state.panY = tab->panY;
+        ClampPan();
+    }
+    SyncTabRenderList();
+    UpdateTitle();
+    Invalidate();
+}
+
+void AppWindow::SyncTabRenderList() {
+    m_state.tabs.clear();
+    m_state.tabs.reserve(m_tabs.Count());
+    int act = m_tabs.ActiveIndex();
+    m_state.activeTabIdx = act;
+    for (int i = 0; i < static_cast<int>(m_tabs.Count()); ++i) {
+        const CanvasTab* t = m_tabs.GetTab(i);
+        if (!t) continue;
+        TabRenderItem item;
+        if (i == act) {
+            item.fullPath = m_currentPath;
+            item.title = m_currentPath.empty() ? m_activeUntitledName : PathUtils::GetFileName(m_currentPath);
+            item.isModified = m_state.isModified;
+            item.isActive = true;
+        } else {
+            item.fullPath = t->filePath;
+            item.title = t->GetDisplayTitle();
+            item.isModified = t->isModified;
+            item.isActive = false;
+        }
+        m_state.tabs.push_back(std::move(item));
+    }
+    m_renderer.SetTabBarVisible(m_settings.alwaysShowTabBar || m_tabs.ShouldShowTabBar());
+}
+
+void AppWindow::CreateNewTab(uint32_t w, uint32_t h, bool transparentBg, bool markUntouched) {
+    CommitTextEditor();
+    CommitPendingShape();
+    CommitFloatingSelection();
+    if (m_tabs.GetActive()) {
+        SyncActiveTabToStorage();
+    }
+
+    auto tab = std::make_unique<CanvasTab>();
+    tab->history.SetMaxBytes(static_cast<size_t>(std::clamp(m_settings.undoLimitMb, 32, 512)) * 1024ull * 1024ull);
+    tab->untitledName = m_tabs.NextUntitledName();
+    tab->canvas.Create(w, h, transparentBg ? 0x00000000u : 0xFFFFFFFFu);
+    tab->untouchedBlank = markUntouched;
+    tab->viewInitialized = false;
+    int idx = m_tabs.AddTab(std::move(tab));
+    m_tabs.SetActiveIndex(idx);
+    m_tools.selection.Reset();
+    m_tools.lassoPath.clear();
+    m_tools.textEditor.Reset();
+    m_tools.shapePreview.Reset();
+    m_tools.hasLastStrokeEnd = false;
+    LoadActiveTabFromStorage();
+}
+
+void AppWindow::SwitchToTab(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(m_tabs.Count())) return;
+    if (idx == m_tabs.ActiveIndex()) return;
+    m_state.fontDropdownOpen = false;
+    CommitTextEditor();
+    CommitPendingShape();
+    CommitFloatingSelection();
+    m_tools.hasLastStrokeEnd = false;
+    SyncActiveTabToStorage();
+    m_tabs.SetActiveIndex(idx);
+    LoadActiveTabFromStorage();
+}
+
+bool AppWindow::CloseTab(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(m_tabs.Count())) return false;
+    if (idx != m_tabs.ActiveIndex()) {
+        CanvasTab* target = m_tabs.GetTab(idx);
+        if (target && target->isModified) {
+            SwitchToTab(idx);
+            if (!ConfirmDiscardIfModified()) return false;
+        }
+    } else {
+        if (!ConfirmDiscardIfModified()) return false;
+    }
+
+    if (m_tabs.Count() <= 1) {
+        NewDocument(m_settings.defaultCanvasWidth, m_settings.defaultCanvasHeight, m_settings.defaultTransparentBg, true);
+        return true;
+    }
+
+    if (idx == m_tabs.ActiveIndex()) {
+        m_tools.selection.Reset();
+        m_tools.lassoPath.clear();
+        m_tools.textEditor.Reset();
+        m_tools.shapePreview.Reset();
+        m_tools.hasLastStrokeEnd = false;
+        SyncActiveTabToStorage();
+        m_tabs.RemoveTab(idx);
+        LoadActiveTabFromStorage();
+    } else {
+        m_tabs.RemoveTab(idx);
+        SyncTabRenderList();
+        Invalidate();
+    }
+    return true;
+}
+
+void AppWindow::CloseOtherTabs(int keepIdx) {
+    if (keepIdx < 0 || keepIdx >= static_cast<int>(m_tabs.Count())) return;
+    SwitchToTab(keepIdx);
+    for (int i = static_cast<int>(m_tabs.Count()) - 1; i >= 0; --i) {
+        if (i == m_tabs.ActiveIndex()) continue;
+        if (!CloseTab(i)) break;
+    }
+}
+
+void AppWindow::CloseTabsToRight(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(m_tabs.Count())) return;
+    for (int i = static_cast<int>(m_tabs.Count()) - 1; i > idx; --i) {
+        if (!CloseTab(i)) break;
+    }
+}
+
+void AppWindow::DuplicateTab(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(m_tabs.Count())) return;
+    if (idx != m_tabs.ActiveIndex()) SwitchToTab(idx);
+    CommitTextEditor();
+    CommitPendingShape();
+    CommitFloatingSelection();
+
+    std::vector<uint32_t> pixCopy = m_canvas.GetPixels();
+    uint32_t cw = m_canvas.GetWidth();
+    uint32_t ch = m_canvas.GetHeight();
+    std::wstring baseTitle = m_currentPath.empty() ? m_activeUntitledName : PathUtils::GetStem(m_currentPath);
+
+    SyncActiveTabToStorage();
+    auto dup = std::make_unique<CanvasTab>();
+    dup->canvas.SetPixels(cw, ch, pixCopy);
+    dup->history.MarkUnsaved();
+    dup->untitledName = baseTitle + L" (Copy)";
+    dup->isModified = true;
+    dup->untouchedBlank = false;
+    dup->zoom = m_state.zoom;
+    dup->panX = m_state.panX;
+    dup->panY = m_state.panY;
+    dup->viewInitialized = true;
+    int newIdx = m_tabs.AddTab(std::move(dup));
+    m_tabs.SetActiveIndex(newIdx);
+    m_tools.selection.Reset();
+    m_tools.lassoPath.clear();
+    m_tools.textEditor.Reset();
+    m_tools.shapePreview.Reset();
+    m_tools.hasLastStrokeEnd = false;
+    LoadActiveTabFromStorage();
+}
+
+void AppWindow::ShowTabContextMenu(int tabIdx, POINT clientPt) {
+    if (tabIdx < 0 || tabIdx >= static_cast<int>(m_tabs.Count())) return;
+    const CanvasTab* t = m_tabs.GetTab(tabIdx);
+    bool hasPath = (tabIdx == m_tabs.ActiveIndex()) ? !m_currentPath.empty() : (t && !t->filePath.empty());
+    bool hasOthers = m_tabs.Count() > 1;
+    bool hasRight = tabIdx < static_cast<int>(m_tabs.Count()) - 1;
+
+    HMENU hMenu = CreatePopupMenu();
+    if (!hMenu) return;
+    AppendMenuW(hMenu, MF_STRING, IDM_TAB_DUPLICATE, L"&Duplicate Tab");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMenu, MF_STRING, IDM_TAB_CLOSE, L"&Close Tab\tCtrl+W");
+    AppendMenuW(hMenu, MF_STRING | (hasOthers ? 0 : MF_GRAYED), IDM_TAB_CLOSE_OTHERS, L"Close &Other Tabs");
+    AppendMenuW(hMenu, MF_STRING | (hasRight ? 0 : MF_GRAYED), IDM_TAB_CLOSE_RIGHT, L"Close Tabs to the &Right");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMenu, MF_STRING | (hasPath ? 0 : MF_GRAYED), IDM_TAB_COPY_PATH, L"Copy File &Path");
+    AppendMenuW(hMenu, MF_STRING | (hasPath ? 0 : MF_GRAYED), IDM_TAB_OPEN_FOLDER, L"Open Containing &Folder");
+
+    POINT screenPt = clientPt;
+    ClientToScreen(m_hWnd, &screenPt);
+    UINT cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, screenPt.x, screenPt.y, 0, m_hWnd, nullptr);
+    DestroyMenu(hMenu);
+
+    if (cmd == IDM_TAB_DUPLICATE)         DuplicateTab(tabIdx);
+    else if (cmd == IDM_TAB_CLOSE)        CloseTab(tabIdx);
+    else if (cmd == IDM_TAB_CLOSE_OTHERS) CloseOtherTabs(tabIdx);
+    else if (cmd == IDM_TAB_CLOSE_RIGHT)  CloseTabsToRight(tabIdx);
+    else if (cmd == IDM_TAB_COPY_PATH || cmd == IDM_TAB_OPEN_FOLDER) {
+        std::wstring p = (tabIdx == m_tabs.ActiveIndex()) ? m_currentPath : (t ? t->filePath : L"");
+        if (!p.empty()) {
+            if (cmd == IDM_TAB_COPY_PATH) {
+                ImageIO::CopyTextToClipboard(m_hWnd, p);
+            } else {
+                std::wstring arg = L"/select,\"" + p + L"\"";
+                ShellExecuteW(m_hWnd, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+            }
+        }
+    }
 }
 
 void AppWindow::ApplyTheme() {
@@ -383,8 +654,11 @@ void AppWindow::CycleThemeMode() {
 
 void AppWindow::MarkModified(bool mod) {
     m_state.isModified = mod;
+    if (mod) m_activeUntouchedBlank = false;
     m_state.canUndo = m_history.CanUndo();
     m_state.canRedo = m_history.CanRedo();
+    SyncActiveTabMetadata();
+    SyncTabRenderList();
     UpdateTitle();
 }
 
@@ -436,7 +710,7 @@ void AppWindow::SaveRecentColors() {
     m_settings.Save();
 }
 
-void AppWindow::NewDocument(uint32_t w, uint32_t h, bool transparentBg) {
+void AppWindow::NewDocument(uint32_t w, uint32_t h, bool transparentBg, bool markUntouched) {
     uint32_t fill = transparentBg ? 0x00000000u : 0xFFFFFFFFu;
     m_canvas.Create(w, h, fill);
     m_history.Clear();
@@ -446,7 +720,9 @@ void AppWindow::NewDocument(uint32_t w, uint32_t h, bool transparentBg) {
     m_tools.shapePreview.Reset();
     m_tools.hasLastStrokeEnd = false;
     m_currentPath.clear();
+    m_activeUntitledName = m_tabs.NextUntitledName();
     m_canSaveDirectly = false;
+    m_activeUntouchedBlank = markUntouched;
     m_state.sourceFormatIsWebp = false;
     m_currentSaveFormat = ExportFormat::Png;
     m_renderer.InvalidateCanvasBitmap();
@@ -461,7 +737,9 @@ void AppWindow::NewFromClipboard() {
         MessageBoxW(m_hWnd, L"No image found in the Windows clipboard.", L"LightPaint", MB_OK | MB_ICONINFORMATION);
         return;
     }
-    if (!ConfirmDiscardIfModified()) return;
+    if (!m_activeUntouchedBlank) {
+        CreateNewTab(pw, ph, true, false);
+    }
     m_canvas.SetPixels(pw, ph, pix);
     m_history.Clear();
     m_history.MarkUnsaved();
@@ -472,6 +750,7 @@ void AppWindow::NewFromClipboard() {
     m_tools.hasLastStrokeEnd = false;
     m_currentPath.clear();
     m_canSaveDirectly = false;
+    m_activeUntouchedBlank = false;
     m_state.sourceFormatIsWebp = false;
     m_currentSaveFormat = ExportFormat::Png;
     m_renderer.InvalidateCanvasBitmap();
@@ -480,8 +759,6 @@ void AppWindow::NewFromClipboard() {
 }
 
 void AppWindow::CaptureScreen() {
-    if (!ConfirmDiscardIfModified()) return;
-
     bool wasVisible = IsWindowVisible(m_hWnd) != FALSE;
     if (wasVisible) {
         ShowWindow(m_hWnd, SW_HIDE);
@@ -534,6 +811,9 @@ void AppWindow::CaptureScreen() {
         return;
     }
 
+    if (!m_activeUntouchedBlank) {
+        CreateNewTab(static_cast<uint32_t>(vw), static_cast<uint32_t>(vh), false, false);
+    }
     m_canvas.SetPixels(static_cast<uint32_t>(vw), static_cast<uint32_t>(vh), pix);
     m_history.Clear();
     m_history.MarkUnsaved();
@@ -544,6 +824,7 @@ void AppWindow::CaptureScreen() {
     m_tools.hasLastStrokeEnd = false;
     m_currentPath.clear();
     m_canSaveDirectly = false;
+    m_activeUntouchedBlank = false;
     m_state.sourceFormatIsWebp = false;
     m_currentSaveFormat = ExportFormat::Png;
     m_renderer.InvalidateCanvasBitmap();
@@ -552,7 +833,6 @@ void AppWindow::CaptureScreen() {
 }
 
 void AppWindow::OpenFileDialog() {
-    if (!ConfirmDiscardIfModified()) return;
     wchar_t fileBuf[MAX_PATH * 2] = {};
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
@@ -598,11 +878,21 @@ bool AppWindow::InsertImageFromFile(const std::wstring& path) {
 }
 
 bool AppWindow::LoadFile(const std::wstring& path) {
+    int existing = m_tabs.FindTabByPath(path);
+    if (existing >= 0) {
+        SwitchToTab(existing);
+        return true;
+    }
+
     LoadedImage img;
     if (!ImageIO::LoadFromFile(path, img)) {
         MessageBoxW(m_hWnd, (L"Could not open image:\n" + path + L"\n\nMake sure the file is a valid image format (for WebP, Windows' WebP Image Extension is required).").c_str(),
                     L"LightPaint", MB_OK | MB_ICONERROR);
         return false;
+    }
+
+    if (!m_activeUntouchedBlank) {
+        CreateNewTab(img.width, img.height, true, false);
     }
 
     m_canvas.SetPixels(img.width, img.height, img.straightBgra);
@@ -611,8 +901,10 @@ bool AppWindow::LoadFile(const std::wstring& path) {
     m_tools.lassoPath.clear();
     m_tools.textEditor.Reset();
     m_tools.shapePreview.Reset();
+    m_tools.hasLastStrokeEnd = false;
     m_currentPath = path;
     m_canSaveDirectly = img.canSaveDirectly;
+    m_activeUntouchedBlank = false;
     m_state.sourceFormatIsWebp = (img.formatName == L"WebP");
     m_currentSaveFormat = img.saveFormat;
 
@@ -1037,6 +1329,7 @@ void AppWindow::SelectTool(ToolType next) {
     if (m_tools.shapePreview.active && next != m_tools.activeTool) CommitPendingShape();
     if (next != ToolType::Eyedropper) m_tools.previousTool = next;
     m_tools.activeTool = next;
+    RefreshCursorNow();
     Invalidate();
 }
 
@@ -1180,7 +1473,6 @@ void AppWindow::OpenColorPicker() {
 
 void AppWindow::OpenNewModal() {
     m_state.fontDropdownOpen = false;
-    if (!ConfirmDiscardIfModified()) return;
     m_state.newModal.width = m_settings.defaultCanvasWidth;
     m_state.newModal.height = m_settings.defaultCanvasHeight;
     m_state.newModal.transparentBg = m_settings.defaultTransparentBg;
@@ -1262,6 +1554,69 @@ void AppWindow::OpenHelpModal() {
     Invalidate();
 }
 
+void AppWindow::SyncOptionsRenderState() {
+    m_state.alwaysShowTabBar = m_settings.alwaysShowTabBar;
+    m_state.defaultCanvasW = m_settings.defaultCanvasWidth;
+    m_state.defaultCanvasH = m_settings.defaultCanvasHeight;
+    m_state.defaultTransparentBg = m_settings.defaultTransparentBg;
+    m_state.undoLimitMb = m_settings.undoLimitMb;
+    m_state.pencilAntiAlias = m_settings.pencilAntiAlias;
+    m_state.eyedropperAutoReturn = m_settings.eyedropperAutoReturn;
+    m_state.defaultEraserMode = m_settings.defaultEraserMode;
+    m_state.defaultFillTolerance = m_settings.defaultFillTolerance;
+    m_state.keepRecentHistory = m_settings.keepRecentHistory;
+    m_state.recentFiles = m_settings.recentFiles;
+    m_state.recentColorsCount = m_settings.recentColors.size();
+    m_state.isPortableMode = AppSettings::IsPortableMode();
+    m_state.settingsDir = AppSettings::GetActiveSettingsDir();
+}
+
+void AppWindow::ApplyUndoLimitToAllTabs() {
+    size_t maxBytes = static_cast<size_t>(std::clamp(m_settings.undoLimitMb, 32, 512)) * 1024ull * 1024ull;
+    m_history.SetMaxBytes(maxBytes);
+    for (int i = 0; i < static_cast<int>(m_tabs.Count()); ++i) {
+        if (i == m_tabs.ActiveIndex()) continue;
+        if (CanvasTab* tab = m_tabs.GetTab(i)) {
+            tab->history.SetMaxBytes(maxBytes);
+        }
+    }
+}
+
+void AppWindow::OpenOptionsModal() {
+    m_state.fontDropdownOpen = false;
+    m_state.shellFeedback.clear();
+    SyncOptionsRenderState();
+    m_state.activeModal = ActiveModal::Options;
+    Invalidate();
+}
+
+void AppWindow::OpenAboutModal() {
+    m_state.fontDropdownOpen = false;
+    m_state.aboutCopiedTick = 0;
+    SyncOptionsRenderState();
+    m_state.activeModal = ActiveModal::About;
+    Invalidate();
+}
+
+void AppWindow::CopyAboutDiagnostics() {
+    float scale = m_renderer.GetDpiScale();
+    int pct = static_cast<int>(std::round(scale * 100.0f));
+    int dpi = static_cast<int>(std::round(scale * 96.0f));
+    std::wstring text;
+    text += L"LightPaint v1.3.0 (x64, C++20 Static /MT)\r\n";
+    text += L"Rendering: Direct2D 1.1 / DirectWrite / D3D11\r\n";
+    text += L"GPU Adapter: " + m_renderer.GetGpuAdapterName() + L"\r\n";
+    text += L"Display Scaling: " + std::to_wstring(pct) + L"% (" + std::to_wstring(dpi) + L" DPI)\r\n";
+    text += L"Binary Footprint: " + (m_state.binarySizeLabel.empty() ? L"Standalone" : m_state.binarySizeLabel) + L"\r\n";
+    text += L"Storage Mode: " + std::wstring(AppSettings::IsPortableMode() ? L"Portable" : L"Local AppData") + L"\r\n";
+    text += L"Settings Dir: " + AppSettings::GetActiveSettingsDir() + L"\r\n";
+    text += L"Open Tabs: " + std::to_wstring(m_tabs.Count()) + L" | Undo Limit: " + std::to_wstring(m_settings.undoLimitMb) + L" MB/tab\r\n";
+    if (ImageIO::CopyTextToClipboard(m_hWnd, text)) {
+        m_state.aboutCopiedTick = GetTickCount64();
+        Invalidate();
+    }
+}
+
 void AppWindow::CloseModal() {
     if (m_heldSpinId != UiHitId::None) {
         KillTimer(m_hWnd, kTimerSpinRepeat);
@@ -1283,6 +1638,8 @@ void AppWindow::CloseModal() {
     m_state.bcDraggingBri = false;
     m_state.bcDraggingCon = false;
     m_state.printSettings.openDropdown = PrintDropdownState::None;
+    m_state.shellFeedback.clear();
+    m_state.aboutCopiedTick = 0;
     Invalidate();
 }
 
@@ -1469,6 +1826,22 @@ void AppWindow::UpdateScrollFromPoint(POINT pt, int axis) {
     }
 }
 
+void AppWindow::UpdateFontDropdownScrollFromPoint(POINT pt) {
+    D2D1_RECT_F tr = m_renderer.GetFontScrollTrack();
+    if (tr.bottom <= tr.top) return;
+    const auto& entries = ToolState::GetSystemFontEntries(m_renderer.GetDWriteFactory());
+    int maxSc = std::max(0, static_cast<int>(entries.size()) - 10);
+    if (maxSc <= 0) return;
+    float t = std::clamp((static_cast<float>(pt.y) - tr.top) / (tr.bottom - tr.top), 0.0f, 1.0f);
+    m_state.fontDropdownScroll = std::clamp(static_cast<int>(std::lround(t * maxSc)), 0, maxSc);
+    Invalidate();
+}
+
+void AppWindow::RefreshCursorNow() {
+    if (!m_hWnd) return;
+    SendMessageW(m_hWnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(m_hWnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+}
+
 bool AppWindow::HandleSetCursor() {
     auto handleCursor = [](int h) -> LPCWSTR {
         if (h == 0 || h == 4) return IDC_SIZENWSE;
@@ -1477,7 +1850,15 @@ bool AppWindow::HandleSetCursor() {
         return IDC_SIZEWE;
     };
 
-    if (m_isPanning || m_spaceHeld || m_draggingSelMove || m_textDraggingMove || m_shapeDragHandle == 8) {
+    if (m_isPanning) {
+        SetCursor(m_cursors.Get(ToolCursorKind::HandGrab));
+        return true;
+    }
+    if (m_spaceHeld) {
+        SetCursor(m_cursors.Get(ToolCursorKind::HandOpen));
+        return true;
+    }
+    if (m_draggingSelMove || m_textDraggingMove || m_shapeDragHandle == 8) {
         SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
         return true;
     }
@@ -1486,7 +1867,7 @@ bool AppWindow::HandleSetCursor() {
         return true;
     }
     if (m_shapeDragHandle >= 10) {
-        SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+        SetCursor(m_cursors.Get(ToolCursorKind::PrecisionCross));
         return true;
     }
     if (m_canvasResizeHandle >= 0) {
@@ -1514,7 +1895,7 @@ bool AppWindow::HandleSetCursor() {
     if (hit.id == UiHitId::ShapeHandle) {
         if (hit.itemIndex == 8) {
             bool curveBending = (m_tools.shapePreview.tool == ToolType::Curve && m_tools.shapePreview.curveStage < 3);
-            SetCursor(LoadCursorW(nullptr, curveBending ? IDC_CROSS : IDC_SIZEALL));
+            SetCursor(curveBending ? m_cursors.Get(ToolCursorKind::PrecisionCross) : LoadCursorW(nullptr, IDC_SIZEALL));
         } else if (hit.itemIndex >= 0 && hit.itemIndex <= 7) {
             SetCursor(LoadCursorW(nullptr, handleCursor(hit.itemIndex)));
         } else {
@@ -1539,7 +1920,9 @@ bool AppWindow::HandleSetCursor() {
     }
     if (hit.id == UiHitId::PickerCard || hit.id == UiHitId::NewCard || hit.id == UiHitId::ResizeCard ||
         hit.id == UiHitId::ExpCard || hit.id == UiHitId::PrtCard || hit.id == UiHitId::RecCard ||
-        hit.id == UiHitId::BcCard || hit.id == UiHitId::HelpCard || hit.id == UiHitId::FontDropList) {
+        hit.id == UiHitId::BcCard || hit.id == UiHitId::HelpCard ||
+        hit.id == UiHitId::OptCard || hit.id == UiHitId::AboutCard ||
+        hit.id == UiHitId::FontDropList) {
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         return true;
     }
@@ -1555,23 +1938,48 @@ bool AppWindow::HandleSetCursor() {
 
     D2D1_RECT_F vp = m_renderer.GetViewportRect();
     if (pt.x >= vp.left && pt.x < vp.right && pt.y >= vp.top && pt.y < vp.bottom) {
-        if (m_tools.activeTool == ToolType::Text) {
-            SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
-            return true;
-        }
-        if (m_tools.activeTool == ToolType::Select && m_tools.selection.active) {
-            float cx = 0, cy = 0;
-            m_renderer.ScreenToCanvas(pt, m_canvas, m_state.zoom, m_state.panX, m_state.panY, cx, cy);
-            int ix = static_cast<int>(std::floor(cx));
-            int iy = static_cast<int>(std::floor(cy));
-            if (ix >= m_tools.selection.x && ix < m_tools.selection.x + m_tools.selection.w &&
-                iy >= m_tools.selection.y && iy < m_tools.selection.y + m_tools.selection.h) {
-                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+        switch (m_tools.activeTool) {
+            case ToolType::Pencil:
+                SetCursor(m_cursors.Get(ToolCursorKind::Pencil));
                 return true;
-            }
+            case ToolType::Brush:
+                SetCursor(m_cursors.Get((m_tools.brushSize * m_state.zoom < 10.0f)
+                                        ? ToolCursorKind::BrushIcon : ToolCursorKind::BrushDot));
+                return true;
+            case ToolType::Eraser:
+                SetCursor(m_cursors.Get((m_tools.eraserSize * m_state.zoom < 10.0f)
+                                        ? ToolCursorKind::EraserIcon : ToolCursorKind::EraserDot));
+                return true;
+            case ToolType::Fill:
+                SetCursor(m_cursors.Get(ToolCursorKind::FillBucket));
+                return true;
+            case ToolType::Eyedropper:
+                SetCursor(m_cursors.Get(ToolCursorKind::Eyedropper));
+                return true;
+            case ToolType::Zoom:
+                SetCursor(m_cursors.Get(ToolCursorKind::ZoomIn));
+                return true;
+            case ToolType::Text:
+                SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                return true;
+            case ToolType::Select:
+                if (m_tools.selection.active) {
+                    float cx = 0, cy = 0;
+                    m_renderer.ScreenToCanvas(pt, m_canvas, m_state.zoom, m_state.panX, m_state.panY, cx, cy);
+                    int ix = static_cast<int>(std::floor(cx));
+                    int iy = static_cast<int>(std::floor(cy));
+                    if (ix >= m_tools.selection.x && ix < m_tools.selection.x + m_tools.selection.w &&
+                        iy >= m_tools.selection.y && iy < m_tools.selection.y + m_tools.selection.h) {
+                        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                        return true;
+                    }
+                }
+                SetCursor(m_cursors.Get(m_tools.freeformSelect ? ToolCursorKind::LassoCross : ToolCursorKind::PrecisionCross));
+                return true;
+            default:
+                SetCursor(m_cursors.Get(ToolCursorKind::PrecisionCross));
+                return true;
         }
-        SetCursor(LoadCursorW(nullptr, IDC_CROSS));
-        return true;
     }
 
     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
@@ -1615,6 +2023,7 @@ void AppWindow::ShowMenuPopup(UiHitId menuId, const D2D1_RECT_F& btnRect) {
 
     if (menuId == UiHitId::MenuFile) {
         AppendMenuW(hMenu, MF_STRING, IDM_FILE_NEW,       L"&New Canvas...\tCtrl+N");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_NEW_TAB,   L"New &Tab\tCtrl+T");
         AppendMenuW(hMenu, MF_STRING, IDM_FILE_NEW_CLIP,  L"New from Clip&board\tCtrl+Shift+V");
         AppendMenuW(hMenu, MF_STRING, IDM_FILE_CAPTURE,   L"Capture &Screen\tF12");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
@@ -1624,6 +2033,7 @@ void AppWindow::ShowMenuPopup(UiHitId menuId, const D2D1_RECT_F& btnRect) {
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING, IDM_FILE_SAVE,      L"&Save\tCtrl+S");
         AppendMenuW(hMenu, MF_STRING, IDM_FILE_SAVEAS,    L"Save &As / Export...\tCtrl+Shift+S");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_CLOSE_TAB, L"&Close Tab\tCtrl+W");
         AppendMenuW(hMenu, MF_STRING, IDM_FILE_WALLPAPER, L"Set as Desktop &Wallpaper");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING, IDM_FILE_PRINT,     L"&Print...\tCtrl+P");
@@ -1639,6 +2049,8 @@ void AppWindow::ShowMenuPopup(UiHitId menuId, const D2D1_RECT_F& btnRect) {
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING, IDM_EDIT_SELECTALL, L"Select &All\tCtrl+A");
         AppendMenuW(hMenu, MF_STRING | (m_tools.selection.active ? 0 : MF_GRAYED), IDM_EDIT_DELETE, L"&Delete Selection\tDel");
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(hMenu, MF_STRING, IDM_EDIT_OPTIONS,   L"&Options...\tCtrl+,");
     } else if (menuId == UiHitId::MenuView) {
         AppendMenuW(hMenu, MF_STRING, IDM_VIEW_ZOOMIN,  L"Zoom &In\tCtrl++");
         AppendMenuW(hMenu, MF_STRING, IDM_VIEW_ZOOMOUT, L"Zoom &Out\tCtrl+-");
@@ -1694,6 +2106,7 @@ void AppWindow::HandleMenuCommand(UINT cmdId) {
 
     switch (cmdId) {
         case IDM_FILE_NEW:       OpenNewModal(); break;
+        case IDM_FILE_NEW_TAB:   CreateNewTab(m_settings.defaultCanvasWidth, m_settings.defaultCanvasHeight, m_settings.defaultTransparentBg, false); break;
         case IDM_FILE_NEW_CLIP:  NewFromClipboard(); break;
         case IDM_FILE_CAPTURE:   CaptureScreen(); break;
         case IDM_FILE_OPEN:      OpenFileDialog(); break;
@@ -1701,6 +2114,7 @@ void AppWindow::HandleMenuCommand(UINT cmdId) {
         case IDM_FILE_RECENT:    OpenRecentModal(); break;
         case IDM_FILE_SAVE:      SaveDocument(false); break;
         case IDM_FILE_SAVEAS:    OpenExportModal(); break;
+        case IDM_FILE_CLOSE_TAB: CloseTab(m_tabs.ActiveIndex()); break;
         case IDM_FILE_WALLPAPER: SetAsDesktopWallpaper(); break;
         case IDM_FILE_PRINT:     OpenPrintModal(); break;
         case IDM_FILE_EXIT:      PostMessageW(m_hWnd, WM_CLOSE, 0, 0); break;
@@ -1712,6 +2126,7 @@ void AppWindow::HandleMenuCommand(UINT cmdId) {
         case IDM_EDIT_PASTE:     PasteFromClipboard(); break;
         case IDM_EDIT_SELECTALL: SelectAll(); break;
         case IDM_EDIT_DELETE:    DeleteSelection(); break;
+        case IDM_EDIT_OPTIONS:   OpenOptionsModal(); break;
 
         case IDM_VIEW_ZOOMIN:     SetZoomCentered(m_state.zoom * 1.25f, vpCenter); break;
         case IDM_VIEW_ZOOMOUT:    SetZoomCentered(m_state.zoom / 1.25f, vpCenter); break;
@@ -1781,10 +2196,7 @@ void AppWindow::HandleMenuCommand(UINT cmdId) {
             MessageBoxW(m_hWnd, L"Removed LightPaint Explorer associations.", L"LightPaint", MB_OK | MB_ICONINFORMATION);
             break;
         case IDM_HELP_ABOUT:
-            MessageBoxW(m_hWnd,
-                        L"LightPaint v1.2\n\nUltra-fast, portable, zero-dependency Windows Paint alternative.\n"
-                        L"Built with C++20, Direct2D 1.1, DirectWrite, and WIC.\n\nMIT License",
-                        L"About LightPaint", MB_OK | MB_ICONINFORMATION);
+            OpenAboutModal();
             break;
         default: break;
     }
@@ -1807,8 +2219,19 @@ void AppWindow::HandleUiClick(const UiHitBox& hit, bool rightButton) {
         case UiHitId::QuickSave:  SaveDocument(false); break;
         case UiHitId::QuickUndo:  DoUndo(); break;
         case UiHitId::QuickRedo:  DoRedo(); break;
-        case UiHitId::QuickPrint: OpenPrintModal(); break;
-        case UiHitId::QuickTheme: CycleThemeMode(); break;
+        case UiHitId::QuickPrint:   OpenPrintModal(); break;
+        case UiHitId::QuickTheme:   CycleThemeMode(); break;
+        case UiHitId::QuickOptions: OpenOptionsModal(); break;
+        case UiHitId::TabItem:
+            if (rightButton) ShowTabContextMenu(hit.itemIndex, m_state.mousePt);
+            else SwitchToTab(hit.itemIndex);
+            break;
+        case UiHitId::TabClose:
+            if (!rightButton) CloseTab(hit.itemIndex);
+            break;
+        case UiHitId::TabAdd:
+            if (!rightButton) CreateNewTab(m_settings.defaultCanvasWidth, m_settings.defaultCanvasHeight, m_settings.defaultTransparentBg, false);
+            break;
 
         case UiHitId::ToolBtn:
             SelectTool(static_cast<ToolType>(hit.itemIndex));
@@ -1845,6 +2268,7 @@ void AppWindow::HandleUiClick(const UiHitBox& hit, bool rightButton) {
             else if (m_tools.activeTool == ToolType::Select) {
                 m_tools.freeformSelect = (hit.itemIndex == 1);
                 m_tools.lassoPath.clear();
+                RefreshCursorNow();
             } else if (IsShapeTool(m_tools.activeTool)) {
                 m_tools.shapeAntiAlias = !m_tools.shapeAntiAlias;
                 SyncPendingShapeStyle();
@@ -2052,7 +2476,11 @@ void AppWindow::HandleModalClick(const UiHitBox& hit, POINT pt) {
             m_settings.defaultCanvasHeight = nm.height;
             m_settings.defaultTransparentBg = nm.transparentBg;
             m_settings.Save();
-            NewDocument(nm.width, nm.height, nm.transparentBg);
+            if (m_activeUntouchedBlank) {
+                NewDocument(nm.width, nm.height, nm.transparentBg, false);
+            } else {
+                CreateNewTab(nm.width, nm.height, nm.transparentBg, false);
+            }
             CloseModal();
         }
     } else if (m == ActiveModal::Resize) {
@@ -2240,7 +2668,7 @@ void AppWindow::HandleModalClick(const UiHitBox& hit, POINT pt) {
                 return;
             }
             CloseModal();
-            if (ConfirmDiscardIfModified()) LoadFile(p);
+            LoadFile(p);
         }
     } else if (m == ActiveModal::AdjustBC) {
         if (hit.id == UiHitId::BcClose) { CloseModal(); return; }
@@ -2275,7 +2703,147 @@ void AppWindow::HandleModalClick(const UiHitBox& hit, POINT pt) {
             CloseModal();
         }
     } else if (m == ActiveModal::Help) {
-        if (hit.id == UiHitId::HelpClose) CloseModal();
+        if (hit.id == UiHitId::HelpClose) {
+            CloseModal();
+        } else if (hit.id == UiHitId::HelpTab) {
+            m_state.helpCategory = std::clamp(hit.itemIndex, 0, 4);
+            Invalidate();
+        }
+    } else if (m == ActiveModal::Options) {
+        bool changed = false;
+        switch (hit.id) {
+            case UiHitId::OptClose:
+            case UiHitId::OptDone:
+                CloseModal();
+                return;
+            case UiHitId::OptTab:
+                m_state.optionsCategory = std::clamp(hit.itemIndex, 0, 3);
+                break;
+            case UiHitId::OptTheme:
+                m_settings.themeMode = static_cast<ThemeMode>(std::clamp(hit.itemIndex, 0, 2));
+                m_state.themeMode = m_settings.themeMode;
+                ApplyTheme();
+                changed = true;
+                break;
+            case UiHitId::OptTabBar:
+                m_settings.alwaysShowTabBar = (hit.itemIndex == 1);
+                SyncTabRenderList();
+                ClampPan();
+                changed = true;
+                break;
+            case UiHitId::OptGrid:
+                m_settings.showGrid = !m_settings.showGrid;
+                m_state.showGrid = m_settings.showGrid;
+                changed = true;
+                break;
+            case UiHitId::OptRulers:
+                m_settings.showRulers = !m_settings.showRulers;
+                m_state.showRulers = m_settings.showRulers;
+                m_renderer.SetRulersVisible(m_state.showRulers);
+                ClampPan();
+                changed = true;
+                break;
+            case UiHitId::OptCanvasPreset: {
+                static const uint32_t kPresets[4][2] = {
+                    { 800, 600 }, { 1280, 720 }, { 1920, 1080 }, { 512, 512 }
+                };
+                int idx = std::clamp(hit.itemIndex, 0, 3);
+                m_settings.defaultCanvasWidth = kPresets[idx][0];
+                m_settings.defaultCanvasHeight = kPresets[idx][1];
+                changed = true;
+                break;
+            }
+            case UiHitId::OptCanvasBg:
+                m_settings.defaultTransparentBg = (hit.itemIndex == 1);
+                changed = true;
+                break;
+            case UiHitId::OptUndoCap: {
+                static const int kCaps[3] = { 64, 128, 256 };
+                m_settings.undoLimitMb = kCaps[std::clamp(hit.itemIndex, 0, 2)];
+                ApplyUndoLimitToAllTabs();
+                changed = true;
+                break;
+            }
+            case UiHitId::OptPencilAA:
+                m_settings.pencilAntiAlias = !m_settings.pencilAntiAlias;
+                m_tools.pencilAntiAlias = m_settings.pencilAntiAlias;
+                changed = true;
+                break;
+            case UiHitId::OptEyeAuto:
+                m_settings.eyedropperAutoReturn = !m_settings.eyedropperAutoReturn;
+                m_tools.eyedropperAutoReturn = m_settings.eyedropperAutoReturn;
+                changed = true;
+                break;
+            case UiHitId::OptEraserMode:
+                m_settings.defaultEraserMode = std::clamp(hit.itemIndex, 0, 1);
+                m_tools.eraserMode = (m_settings.defaultEraserMode == 0) ? EraserMode::Transparent : EraserMode::SecondaryColor;
+                changed = true;
+                break;
+            case UiHitId::OptFillTol: {
+                static const int kTols[4] = { 0, 12, 25, 40 };
+                m_settings.defaultFillTolerance = kTols[std::clamp(hit.itemIndex, 0, 3)];
+                m_tools.fillTolerance = m_settings.defaultFillTolerance;
+                changed = true;
+                break;
+            }
+            case UiHitId::OptRegShell:
+                RegisterShellAssociations();
+                m_state.shellFeedback = L"Registered ✓";
+                break;
+            case UiHitId::OptUnregShell:
+                UnregisterShellAssociations();
+                m_state.shellFeedback = L"Removed";
+                break;
+            case UiHitId::OptKeepRecent:
+                m_settings.keepRecentHistory = !m_settings.keepRecentHistory;
+                changed = true;
+                break;
+            case UiHitId::OptClearRecent:
+                m_settings.recentFiles.clear();
+                changed = true;
+                break;
+            case UiHitId::OptClearColors:
+                m_settings.recentColors.clear();
+                m_tools.recentColors.clear();
+                changed = true;
+                break;
+            case UiHitId::OptOpenSettingsDir: {
+                std::wstring dir = AppSettings::GetActiveSettingsDir();
+                if (!dir.empty()) {
+                    CreateDirectoryW(dir.c_str(), nullptr);
+                    ShellExecuteW(m_hWnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+                break;
+            }
+            case UiHitId::OptReset:
+                m_settings.ResetToDefaults();
+                m_state.themeMode = m_settings.themeMode;
+                ApplyTheme();
+                m_state.showGrid = m_settings.showGrid;
+                m_state.showRulers = m_settings.showRulers;
+                m_renderer.SetRulersVisible(m_state.showRulers);
+                m_tools.pencilAntiAlias = m_settings.pencilAntiAlias;
+                m_tools.eyedropperAutoReturn = m_settings.eyedropperAutoReturn;
+                m_tools.eraserMode = (m_settings.defaultEraserMode == 0) ? EraserMode::Transparent : EraserMode::SecondaryColor;
+                m_tools.fillTolerance = m_settings.defaultFillTolerance;
+                ApplyUndoLimitToAllTabs();
+                SyncTabRenderList();
+                ClampPan();
+                m_state.shellFeedback.clear();
+                changed = true;
+                break;
+            default:
+                break;
+        }
+        if (changed) m_settings.Save();
+        SyncOptionsRenderState();
+        Invalidate();
+    } else if (m == ActiveModal::About) {
+        if (hit.id == UiHitId::AboutClose || hit.id == UiHitId::AboutOk) {
+            CloseModal();
+        } else if (hit.id == UiHitId::AboutCopyDiag) {
+            CopyAboutDiagnostics();
+        }
     }
 }
 
@@ -2354,6 +2922,50 @@ void AppWindow::HandleModalKeyDown(WPARAM vk) {
     bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     int step = shift ? 10 : 1;
+
+    if (m_state.activeModal == ActiveModal::Help) {
+        if (vk == VK_F1) { CloseModal(); return; }
+        if (vk >= '1' && vk <= '5') {
+            m_state.helpCategory = static_cast<int>(vk - '1');
+            Invalidate();
+            return;
+        }
+        if (vk == VK_LEFT || (vk == VK_TAB && shift)) {
+            m_state.helpCategory = (m_state.helpCategory + 4) % 5;
+            Invalidate();
+            return;
+        }
+        if (vk == VK_RIGHT || vk == VK_TAB) {
+            m_state.helpCategory = (m_state.helpCategory + 1) % 5;
+            Invalidate();
+            return;
+        }
+        return;
+    }
+    if (m_state.activeModal == ActiveModal::Options) {
+        if (vk == VK_RETURN) { CloseModal(); return; }
+        if (vk >= '1' && vk <= '4') {
+            m_state.optionsCategory = static_cast<int>(vk - '1');
+            Invalidate();
+            return;
+        }
+        if (vk == VK_LEFT || (vk == VK_TAB && shift)) {
+            m_state.optionsCategory = (m_state.optionsCategory + 3) % 4;
+            Invalidate();
+            return;
+        }
+        if (vk == VK_RIGHT || vk == VK_TAB) {
+            m_state.optionsCategory = (m_state.optionsCategory + 1) % 4;
+            Invalidate();
+            return;
+        }
+        return;
+    }
+    if (m_state.activeModal == ActiveModal::About) {
+        if (ctrl && vk == 'C') { CopyAboutDiagnostics(); return; }
+        if (vk == VK_RETURN) { CloseModal(); return; }
+        return;
+    }
 
     if (m_state.activeModal == ActiveModal::ColorPicker) {
         auto& cp = m_state.colorPicker;
@@ -3273,6 +3885,7 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DPICHANGED: {
             m_renderer.UpdateDpi(static_cast<float>(HIWORD(wParam)));
+            m_cursors.UpdateDpi(m_renderer.GetDpiScale());
             auto* prc = reinterpret_cast<const RECT*>(lParam);
             SetWindowPos(m_hWnd, nullptr, prc->left, prc->top, prc->right - prc->left, prc->bottom - prc->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
@@ -3330,6 +3943,11 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_TIMER:
             if (wParam == kTimerCaret) {
+                if (m_state.activeModal == ActiveModal::About && m_state.aboutCopiedTick != 0 &&
+                    (GetTickCount64() - m_state.aboutCopiedTick) >= 2200) {
+                    m_state.aboutCopiedTick = 0;
+                    Invalidate();
+                }
                 bool needBlink = m_tools.textEditor.active ||
                                  (m_state.activeModal == ActiveModal::ColorPicker &&
                                   (m_state.colorPicker.editingHex || m_state.colorPicker.activeRgbaField != 0)) ||
@@ -3360,7 +3978,7 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (DragQueryFileW(hDrop, 0, path, ARRAYSIZE(path)) > 0) {
                 if (GetKeyState(VK_SHIFT) & 0x8000) {
                     InsertImageFromFile(path);
-                } else if (ConfirmDiscardIfModified()) {
+                } else {
                     LoadFile(path);
                 }
             }
@@ -3383,6 +4001,7 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (m_state.exportModal.draggingQuality)  { UpdateExportQualitySlider(pt); return 0; }
             if (m_state.bcDraggingBri)                { UpdateAdjustBCSlider(pt, false); return 0; }
             if (m_state.bcDraggingCon)                { UpdateAdjustBCSlider(pt, true); return 0; }
+            if (m_draggingFontScroll)                 { UpdateFontDropdownScrollFromPoint(pt); return 0; }
             if (m_draggingScrollAxis > 0)             { UpdateScrollFromPoint(pt, m_draggingScrollAxis); return 0; }
             if (m_draggingSliderIdx == 10)            { UpdateStatusZoomSlider(pt); return 0; }
             if (m_draggingSliderIdx >= 0)             { UpdateContextSlider(pt, m_draggingSliderIdx); return 0; }
@@ -3451,7 +4070,14 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
 
             if (m_state.fontDropdownOpen) {
-                if (hit.id != UiHitId::CtxFontCycle && hit.id != UiHitId::FontDropList && hit.id != UiHitId::FontDropItem) {
+                if (hit.id == UiHitId::FontDropScroll && !right) {
+                    m_draggingFontScroll = true;
+                    SetCapture(m_hWnd);
+                    UpdateFontDropdownScrollFromPoint(pt);
+                    return 0;
+                }
+                if (hit.id != UiHitId::CtxFontCycle && hit.id != UiHitId::FontDropList &&
+                    hit.id != UiHitId::FontDropItem && hit.id != UiHitId::FontDropScroll) {
                     m_state.fontDropdownOpen = false;
                     Invalidate();
                     if (hit.id == UiHitId::None) return 0;
@@ -3571,9 +4197,17 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_MBUTTONDOWN: {
             POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            if (m_state.activeModal == ActiveModal::None) {
+                UiHitBox hit = m_renderer.HitTest(pt);
+                if (hit.id == UiHitId::TabItem || hit.id == UiHitId::TabClose) {
+                    CloseTab(hit.itemIndex);
+                    return 0;
+                }
+            }
             m_isPanning = true;
             m_lastPanPt = pt;
             SetCapture(m_hWnd);
+            RefreshCursorNow();
             return 0;
         }
 
@@ -3589,9 +4223,10 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (m_state.exportModal.draggingQuality)  { m_state.exportModal.draggingQuality = false; ReleaseCapture(); return 0; }
             if (m_state.bcDraggingBri)                { m_state.bcDraggingBri = false; ReleaseCapture(); return 0; }
             if (m_state.bcDraggingCon)                { m_state.bcDraggingCon = false; ReleaseCapture(); return 0; }
+            if (m_draggingFontScroll)                 { m_draggingFontScroll = false; ReleaseCapture(); return 0; }
             if (m_draggingScrollAxis > 0)             { m_draggingScrollAxis = 0; ReleaseCapture(); return 0; }
             if (m_draggingSliderIdx >= 0)             { m_draggingSliderIdx = -1; ReleaseCapture(); return 0; }
-            if (m_isPanning)                          { m_isPanning = false; ReleaseCapture(); return 0; }
+            if (m_isPanning)                          { m_isPanning = false; ReleaseCapture(); RefreshCursorNow(); return 0; }
             HandleCanvasMouseUp(pt);
             return 0;
         }
@@ -3674,6 +4309,18 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 HandleModalChar(ch);
                 return 0;
             }
+            if (m_state.fontDropdownOpen && iswalpha(ch)) {
+                const auto& entries = ToolState::GetSystemFontEntries(m_renderer.GetDWriteFactory());
+                wchar_t target = static_cast<wchar_t>(towupper(ch));
+                for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
+                    if (!entries[i].name.empty() && static_cast<wchar_t>(towupper(entries[i].name[0])) >= target) {
+                        m_state.fontDropdownScroll = std::clamp(i, 0, std::max(0, static_cast<int>(entries.size()) - 10));
+                        Invalidate();
+                        break;
+                    }
+                }
+                return 0;
+            }
             if (m_tools.textEditor.active) {
                 auto& ed = m_tools.textEditor;
                 if (ch == L'\b') {
@@ -3730,7 +4377,7 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == VK_F11) { ToggleFullScreen(); return 0; }
             if (wParam == VK_F12) { CaptureScreen(); return 0; }
             if (wParam == VK_SPACE && !m_tools.textEditor.active) {
-                m_spaceHeld = true;
+                if (!m_spaceHeld) { m_spaceHeld = true; RefreshCursorNow(); }
                 return 0;
             }
             if (wParam == VK_F1) { OpenHelpModal(); return 0; }
@@ -3803,7 +4450,20 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     case 'S': SaveDocument(shift); return 0;
                     case 'P': OpenPrintModal(); return 0;
                     case 'R': if (shift) ToggleRulers(); else OpenRecentModal(); return 0;
-                    case 'T': if (shift) TrimTransparentBorders(); return 0;
+                    case 'T':
+                        if (shift) TrimTransparentBorders();
+                        else CreateNewTab(m_settings.defaultCanvasWidth, m_settings.defaultCanvasHeight, m_settings.defaultTransparentBg, false);
+                        return 0;
+                    case 'W': CloseTab(m_tabs.ActiveIndex()); return 0;
+                    case VK_TAB:
+                        if (m_tabs.Count() > 1) SwitchToTab(shift ? m_tabs.PrevIndex() : m_tabs.NextIndex());
+                        return 0;
+                    case VK_PRIOR:
+                        if (m_tabs.Count() > 1) SwitchToTab(m_tabs.PrevIndex());
+                        return 0;
+                    case VK_NEXT:
+                        if (m_tabs.Count() > 1) SwitchToTab(m_tabs.NextIndex());
+                        return 0;
                     case 'B': OpenAdjustBCModal(); return 0;
                     case 'I': HandleMenuCommand(IDM_IMG_INVERT); return 0;
                     case 'Z': if (shift) DoRedo(); else DoUndo(); return 0;
@@ -3814,6 +4474,7 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     case 'A': SelectAll(); return 0;
                     case 'E': OpenResizeModal(); return 0;
                     case 'G': HandleMenuCommand(IDM_VIEW_GRID); return 0;
+                    case VK_OEM_COMMA: if (!shift) { OpenOptionsModal(); return 0; } break;
                     case VK_OEM_PLUS: case VK_ADD: HandleMenuCommand(IDM_VIEW_ZOOMIN); return 0;
                     case VK_OEM_MINUS: case VK_SUBTRACT: HandleMenuCommand(IDM_VIEW_ZOOMOUT); return 0;
                     case '0': ResetViewFit(); return 0;
@@ -3889,11 +4550,18 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_KEYUP:
-            if (wParam == VK_SPACE) m_spaceHeld = false;
+            if (wParam == VK_SPACE) { m_spaceHeld = false; RefreshCursorNow(); }
             return 0;
 
         case WM_CLOSE:
-            if (!ConfirmDiscardIfModified()) return 0;
+            SyncActiveTabMetadata();
+            for (int i = 0; i < static_cast<int>(m_tabs.Count()); ++i) {
+                CanvasTab* t = m_tabs.GetTab(i);
+                bool mod = (i == m_tabs.ActiveIndex()) ? m_state.isModified : (t && t->isModified);
+                if (!mod) continue;
+                if (i != m_tabs.ActiveIndex()) SwitchToTab(i);
+                if (!ConfirmDiscardIfModified()) return 0;
+            }
             if (m_state.fullScreen) ToggleFullScreen();
             {
                 WINDOWPLACEMENT wp = { sizeof(wp) };

@@ -164,6 +164,11 @@ struct ShapePreview {
     }
 };
 
+struct SystemFontEntry {
+    std::wstring name;
+    bool hasLatinPreview = true;
+};
+
 struct ToolState {
     ToolType activeTool = ToolType::Brush;
     ToolType previousTool = ToolType::Brush; // for eyedropper auto-return
@@ -205,5 +210,6 @@ struct ToolState {
     static const std::array<uint32_t, 20>& GetDefaultPalette();
     static const wchar_t* GetToolName(ToolType t);
     static const std::vector<std::wstring>& GetFontFamilies();
+    static const std::vector<SystemFontEntry>& GetSystemFontEntries(IDWriteFactory* dwrite);
     static const std::vector<std::wstring>& GetSystemFontFamilies(IDWriteFactory* dwrite);
 };

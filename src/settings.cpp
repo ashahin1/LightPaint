@@ -66,7 +66,7 @@ std::wstring AppSettings::GetSettingsFilePath() {
 }
 
 void AppSettings::AddRecentFile(const std::wstring& path) {
-    if (path.empty()) return;
+    if (!keepRecentHistory || path.empty()) return;
     recentFiles.erase(std::remove_if(recentFiles.begin(), recentFiles.end(),
         [&](const std::wstring& existing) { return _wcsicmp(existing.c_str(), path.c_str()) == 0; }),
         recentFiles.end());
@@ -74,6 +74,22 @@ void AppSettings::AddRecentFile(const std::wstring& path) {
     if (recentFiles.size() > kMaxRecentFiles) {
         recentFiles.resize(kMaxRecentFiles);
     }
+}
+
+void AppSettings::ResetToDefaults() {
+    themeMode = ThemeMode::System;
+    defaultCanvasWidth = 1280;
+    defaultCanvasHeight = 720;
+    defaultTransparentBg = false;
+    showGrid = false;
+    showRulers = false;
+    pencilAntiAlias = false;
+    eyedropperAutoReturn = true;
+    alwaysShowTabBar = false;
+    defaultEraserMode = 0;
+    defaultFillTolerance = 12;
+    undoLimitMb = 128;
+    keepRecentHistory = true;
 }
 
 void AppSettings::Load() {
@@ -133,6 +149,16 @@ bool AppSettings::LoadFromFile(const std::wstring& path) {
             pencilAntiAlias = (val == "1" || val == "true");
         } else if (key == "eyedropper_auto_return") {
             eyedropperAutoReturn = (val == "1" || val == "true");
+        } else if (key == "always_show_tab_bar") {
+            alwaysShowTabBar = (val == "1" || val == "true");
+        } else if (key == "default_eraser_mode") {
+            defaultEraserMode = std::clamp(atoi(val.c_str()), 0, 1);
+        } else if (key == "default_fill_tolerance") {
+            defaultFillTolerance = std::clamp(atoi(val.c_str()), 0, 100);
+        } else if (key == "undo_limit_mb") {
+            undoLimitMb = std::clamp(atoi(val.c_str()), 32, 512);
+        } else if (key == "keep_recent_history") {
+            keepRecentHistory = (val == "1" || val == "true");
         } else if (key == "win_x") {
             windowX = atoi(val.c_str());
         } else if (key == "win_y") {
@@ -186,6 +212,11 @@ bool AppSettings::SaveToFile(const std::wstring& path) const {
     out += "show_rulers=" + std::string(showRulers ? "1" : "0") + "\r\n";
     out += "pencil_aa=" + std::string(pencilAntiAlias ? "1" : "0") + "\r\n";
     out += "eyedropper_auto_return=" + std::string(eyedropperAutoReturn ? "1" : "0") + "\r\n";
+    out += "always_show_tab_bar=" + std::string(alwaysShowTabBar ? "1" : "0") + "\r\n";
+    out += "default_eraser_mode=" + std::to_string(std::clamp(defaultEraserMode, 0, 1)) + "\r\n";
+    out += "default_fill_tolerance=" + std::to_string(std::clamp(defaultFillTolerance, 0, 100)) + "\r\n";
+    out += "undo_limit_mb=" + std::to_string(std::clamp(undoLimitMb, 32, 512)) + "\r\n";
+    out += "keep_recent_history=" + std::string(keepRecentHistory ? "1" : "0") + "\r\n";
     if (windowX != CW_USEDEFAULT) out += "win_x=" + std::to_string(windowX) + "\r\n";
     if (windowY != CW_USEDEFAULT) out += "win_y=" + std::to_string(windowY) + "\r\n";
     out += "win_w=" + std::to_string(windowW) + "\r\n";
