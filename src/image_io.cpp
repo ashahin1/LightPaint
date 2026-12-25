@@ -110,6 +110,10 @@ bool EnsureWicInitialized() {
     return SUCCEEDED(hr) && g_wicFactory != nullptr;
 }
 
+void ShutdownWic() {
+    g_wicFactory.Reset();
+}
+
 IWICImagingFactory* GetWicFactory() {
     if (!g_wicFactory) EnsureWicInitialized();
     return g_wicFactory.Get();

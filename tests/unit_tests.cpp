@@ -15,6 +15,7 @@ static int g_failures = 0;
 #define CHECK(cond, msg) do { \
     if (!(cond)) { \
         std::printf("[FAIL] %s (line %d)\n", msg, __LINE__); \
+        std::fflush(stdout); \
         ++g_failures; \
     } \
 } while (0)
@@ -578,10 +579,34 @@ static void TestStage7V13Features() {
     CHECK(hm.TotalMemoryBytes() <= 16ull * 1024 * 1024, "HistoryManager::SetMaxBytes trims immediately");
 }
 
+static void TestWicComShutdownLifecycle() {
+    // Regression test: releasing static g_wicFactory before CoUninitialize avoids
+    // 0xC0000005 access violation when windowscodecs.dll is unloaded on exit.
+    CHECK(ImageIO::EnsureWicInitialized(), "WIC initializes before shutdown test");
+    CHECK(ImageIO::GetWicFactory() != nullptr, "GetWicFactory returns live pointer");
+    ImageIO::ShutdownWic();
+    CoUninitialize();
+
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    CHECK(SUCCEEDED(hr), "CoInitializeEx succeeds after clean ShutdownWic + CoUninitialize");
+    if (SUCCEEDED(hr)) {
+        CHECK(ImageIO::EnsureWicInitialized(), "WIC re-initializes cleanly after COM restart");
+        std::vector<uint32_t> px(4, Pixel::MakeBgra(12, 34, 56, 255));
+        std::vector<uint8_t> png;
+        LoadedImage decoded;
+        CHECK(ImageIO::EncodeToMemory(px, 2, 2, ExportFormat::Png, 100, ExportMatte::KeepAlpha, png),
+              "PNG encode succeeds after WIC re-init");
+        CHECK(ImageIO::DecodeFromMemory(png.data(), png.size(), decoded) && decoded.width == 2 && decoded.height == 2,
+              "PNG decode succeeds after WIC re-init");
+        ImageIO::ShutdownWic();
+    }
+}
+
 int main() {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(hr)) {
         std::printf("[FAIL] CoInitializeEx failed\n");
+        std::fflush(stdout);
         return 1;
     }
 
@@ -593,13 +618,17 @@ int main() {
     TestStage5Upgrades();
     TestStage6V12Features();
     TestStage7V13Features();
+    TestWicComShutdownLifecycle();
 
+    ImageIO::ShutdownWic();
     CoUninitialize();
 
     if (g_failures == 0) {
         std::printf("\nALL UNIT TESTS PASSED!\n");
+        std::fflush(stdout);
         return 0;
     }
     std::printf("\nUNIT TESTS FAILED: %d failure(s)\n", g_failures);
+    std::fflush(stdout);
     return 1;
 }

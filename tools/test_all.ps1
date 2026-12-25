@@ -39,4 +39,10 @@ if ($LASTEXITCODE -ne 0) {
 
 Write-Host "Running bin\unit_tests.exe..." -ForegroundColor Cyan
 & .\bin\unit_tests.exe
-exit $LASTEXITCODE
+$exitCode = $LASTEXITCODE
+if ($exitCode -ne 0) {
+    $hex = ("0x{0:X8}" -f ($exitCode -band 0xFFFFFFFF))
+    Write-Error ("unit_tests.exe exited with code {0} ({1})" -f $exitCode, $hex)
+    exit $exitCode
+}
+exit 0

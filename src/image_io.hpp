@@ -41,6 +41,7 @@ struct LoadedImage {
 
 namespace ImageIO {
     bool EnsureWicInitialized();
+    void ShutdownWic();
     IWICImagingFactory* GetWicFactory();
 
     const std::vector<ExportFormatInfo>& GetExportFormats();

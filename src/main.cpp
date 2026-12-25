@@ -1,13 +1,30 @@
 #include "pch.hpp"
 #include "app_window.hpp"
+#include "image_io.hpp"
+
+namespace {
+    struct ComScope {
+        HRESULT hr = E_FAIL;
+        explicit ComScope(DWORD coInit) : hr(CoInitializeEx(nullptr, coInit)) {}
+        ~ComScope() {
+            if (SUCCEEDED(hr)) {
+                ImageIO::ShutdownWic();
+                CoUninitialize();
+            }
+        }
+        bool Ok() const { return SUCCEEDED(hr); }
+        ComScope(const ComScope&) = delete;
+        ComScope& operator=(const ComScope&) = delete;
+    };
+}
 
 int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, LPWSTR /*lpCmdLine*/, int nCmdShow) {
     UNREFERENCED_PARAMETER(hInstance);
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (FAILED(hr)) {
+    ComScope com(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (!com.Ok()) {
         return 1;
     }
 
@@ -46,7 +63,6 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, LPWSTR /
                 L"You can now right-click any image and choose 'Open with > LightPaint'.",
                 L"LightPaint", MB_OK | MB_ICONINFORMATION);
         }
-        CoUninitialize();
         return 0;
     }
 
@@ -57,24 +73,25 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, LPWSTR /
                 L"LightPaint file associations have been removed cleanly.",
                 L"LightPaint", MB_OK | MB_ICONINFORMATION);
         }
-        CoUninitialize();
         return 0;
     }
 
     AppWindow::InitializeDarkMode();
 
-    AppWindow app;
-    if (!app.Create(nCmdShow, initialFile)) {
-        CoUninitialize();
-        return 1;
+    int exitCode = 0;
+    {
+        AppWindow app;
+        if (!app.Create(nCmdShow, initialFile)) {
+            return 1;
+        }
+
+        MSG msg = {};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        exitCode = static_cast<int>(msg.wParam);
     }
 
-    MSG msg = {};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-
-    CoUninitialize();
-    return static_cast<int>(msg.wParam);
+    return exitCode;
 }
