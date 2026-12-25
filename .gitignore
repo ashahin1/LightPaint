@@ -10,3 +10,10 @@ bin/
 *.tmp
 *.lp_tmp
 .vs/
+.vscode/
+settings.ini
+portable.txt
+*.user
+*.suo
+dist/
+*.zip

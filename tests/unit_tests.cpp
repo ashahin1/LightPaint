@@ -151,7 +151,7 @@ static void TestImageIOAndWebP() {
     CHECK(ImageIO::DecodeFromMemory(tiffBytes.data(), tiffBytes.size(), dec), "TIFF decode");
 
     // WebP decode test using sibling sample
-    const wchar_t* webpPath = L"c:\\AntiGravity_Projects\\LightPhotoViewer\\samples\\04_modern.webp";
+    const wchar_t* webpPath = L"..\\LightPhotoViewer\\samples\\04_modern.webp";
     if (PathUtils::FileExists(webpPath)) {
         LoadedImage webp;
         bool loaded = ImageIO::LoadFromFile(webpPath, webp);
