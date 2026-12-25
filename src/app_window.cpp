@@ -15,6 +15,7 @@ namespace {
     // Popup menu command IDs
     enum MenuCmd : UINT {
         IDM_FILE_NEW = 1001,
+        IDM_FILE_NEW_CLIP,
         IDM_FILE_OPEN,
         IDM_FILE_RECENT,
         IDM_FILE_SAVE,
@@ -35,6 +36,7 @@ namespace {
         IDM_VIEW_ZOOM100,
         IDM_VIEW_ZOOMFIT,
         IDM_VIEW_GRID,
+        IDM_VIEW_RULERS,
         IDM_VIEW_THEME_AUTO,
         IDM_VIEW_THEME_LIGHT,
         IDM_VIEW_THEME_DARK,
@@ -49,6 +51,11 @@ namespace {
         IDM_IMG_INVERT,
         IDM_IMG_CLEAR_TRANS,
         IDM_IMG_CLEAR_WHITE,
+
+        IDM_SEL_FLIPH = 1351,
+        IDM_SEL_FLIPV,
+        IDM_SEL_ROT90,
+        IDM_SEL_ROT270,
 
         IDM_HELP_SHORTCUTS = 1401,
         IDM_HELP_REGISTER,
@@ -80,6 +87,38 @@ namespace {
                            static_cast<DWORD>((data.size() + 1) * sizeof(wchar_t)));
             RegCloseKey(hKey);
         }
+    }
+
+    void ApplyResizeFieldValue(ResizeModalState& rm, int field, uint32_t v) {
+        uint32_t maxV = rm.unitPercent ? 1000u : 8192u;
+        v = std::clamp<uint32_t>(v, 1u, maxV);
+        if (field == 1) {
+            rm.width = v;
+            if (rm.lockAspect) {
+                if (rm.unitPercent) rm.height = v;
+                else rm.height = std::clamp<uint32_t>(static_cast<uint32_t>(static_cast<double>(v) * rm.origH / std::max<uint32_t>(1, rm.origW) + 0.5), 1u, 8192u);
+            }
+        } else if (field == 2) {
+            rm.height = v;
+            if (rm.lockAspect) {
+                if (rm.unitPercent) rm.width = v;
+                else rm.width = std::clamp<uint32_t>(static_cast<uint32_t>(static_cast<double>(v) * rm.origW / std::max<uint32_t>(1, rm.origH) + 0.5), 1u, 8192u);
+            }
+        }
+    }
+
+    void StepResizeField(ResizeModalState& rm, int field, int delta) {
+        if (rm.activeField != 0 && !rm.editBuffer.empty()) {
+            int parsed = _wtoi(rm.editBuffer.c_str());
+            if (parsed > 0) ApplyResizeFieldValue(rm, rm.activeField, static_cast<uint32_t>(parsed));
+        }
+        int cur = (field == 1) ? static_cast<int>(rm.width) : static_cast<int>(rm.height);
+        int maxV = rm.unitPercent ? 1000 : 8192;
+        uint32_t next = static_cast<uint32_t>(std::clamp(cur + delta, 1, maxV));
+        ApplyResizeFieldValue(rm, field, next);
+        rm.activeField = field;
+        rm.editBuffer = std::to_wstring(field == 1 ? rm.width : rm.height);
+        rm.selectAll = false;
     }
 }
 
@@ -154,6 +193,9 @@ bool AppWindow::Create(int nCmdShow, const std::wstring& initialFile) {
     m_settings.Load();
     m_state.themeMode = m_settings.themeMode;
     m_state.showGrid = m_settings.showGrid;
+    m_state.showRulers = m_settings.showRulers;
+    m_tools.pencilAntiAlias = m_settings.pencilAntiAlias;
+    m_tools.eyedropperAutoReturn = m_settings.eyedropperAutoReturn;
     m_state.recentFiles = m_settings.recentFiles;
 
     WNDCLASSEXW wc = {};
@@ -180,6 +222,7 @@ bool AppWindow::Create(int nCmdShow, const std::wstring& initialFile) {
         MessageBoxW(m_hWnd, L"Failed to initialize Direct2D / Direct3D 11 renderer.", L"LightPaint", MB_OK | MB_ICONERROR);
         return false;
     }
+    m_renderer.SetRulersVisible(m_state.showRulers);
 
     ApplyTheme();
 
@@ -267,6 +310,7 @@ void AppWindow::SetZoomCentered(float newZoom, POINT anchorPt) {
     m_state.panX = newLeft + (m_canvas.GetWidth() * newZoom) * 0.5f - vpCx;
     m_state.panY = newTop  + (m_canvas.GetHeight() * newZoom) * 0.5f - vpCy;
     m_state.zoom = newZoom;
+    ClampPan();
     Invalidate();
 }
 
@@ -292,12 +336,36 @@ void AppWindow::NewDocument(uint32_t w, uint32_t h, bool transparentBg) {
     m_tools.selection.Reset();
     m_tools.textEditor.Reset();
     m_tools.shapePreview.active = false;
+    m_tools.hasLastStrokeEnd = false;
     m_currentPath.clear();
     m_canSaveDirectly = false;
     m_currentSaveFormat = ExportFormat::Png;
     m_renderer.InvalidateCanvasBitmap();
     ResetViewFit();
     MarkModified(false);
+}
+
+void AppWindow::NewFromClipboard() {
+    uint32_t pw = 0, ph = 0;
+    std::vector<uint32_t> pix;
+    if (!ImageIO::PastePixelsFromClipboard(m_hWnd, pw, ph, pix)) {
+        MessageBoxW(m_hWnd, L"No image found in the Windows clipboard.", L"LightPaint", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (!ConfirmDiscardIfModified()) return;
+    m_canvas.SetPixels(pw, ph, pix);
+    m_history.Clear();
+    m_history.MarkUnsaved();
+    m_tools.selection.Reset();
+    m_tools.textEditor.Reset();
+    m_tools.shapePreview.active = false;
+    m_tools.hasLastStrokeEnd = false;
+    m_currentPath.clear();
+    m_canSaveDirectly = false;
+    m_currentSaveFormat = ExportFormat::Png;
+    m_renderer.InvalidateCanvasBitmap();
+    ResetViewFit();
+    MarkModified(true);
 }
 
 void AppWindow::OpenFileDialog() {
@@ -358,6 +426,7 @@ void AppWindow::SaveDocument(bool forceSaveAs) {
     if (ImageIO::EncodeToMemory(m_canvas.GetPixels(), m_canvas.GetWidth(), m_canvas.GetHeight(),
                                 m_currentSaveFormat, 92, matte, bytes) &&
         ImageIO::WriteBytesToFileAtomic(m_currentPath, bytes)) {
+        m_history.MarkSaved();
         MarkModified(false);
     } else {
         MessageBoxW(m_hWnd, L"Failed to save image.", L"LightPaint", MB_OK | MB_ICONERROR);
@@ -420,6 +489,7 @@ void AppWindow::ExecuteExportSave() {
     m_settings.Save();
     m_state.recentFiles = m_settings.recentFiles;
     CloseModal();
+    m_history.MarkSaved();
     MarkModified(false);
 }
 
@@ -427,7 +497,7 @@ void AppWindow::DoUndo() {
     CommitTextEditor();
     CommitFloatingSelection();
     if (m_history.Undo(m_canvas)) {
-        MarkModified(true);
+        MarkModified(!m_history.IsAtSavedState());
         Invalidate();
     }
 }
@@ -436,7 +506,7 @@ void AppWindow::DoRedo() {
     CommitTextEditor();
     CommitFloatingSelection();
     if (m_history.Redo(m_canvas)) {
-        MarkModified(true);
+        MarkModified(!m_history.IsAtSavedState());
         Invalidate();
     }
 }
@@ -449,13 +519,23 @@ void AppWindow::LiftFloatingSelectionIfNeeded() {
     uint32_t clearCol = m_tools.eraserMode == EraserMode::Transparent ? 0x00000000u : m_tools.secondaryColor;
     sel.useTransparentKey = m_tools.transparentSelection;
     sel.keyColor = m_tools.secondaryColor;
-    std::vector<uint32_t> before = sel.pixels;
+    sel.liftedFromCanvas = true;
+    sel.liftOrigRect = rc;
+    sel.liftOrigCanvasPixels = sel.pixels;
     m_canvas.ClearRegion(rc, clearCol);
-    std::vector<uint32_t> after;
-    m_canvas.CopyRegion(rc, after);
-    m_history.PushPatch(rc, std::move(before), std::move(after));
     sel.lifted = true;
-    MarkModified(true);
+    sel.BumpRevision();
+    Invalidate();
+}
+
+void AppWindow::CancelFloatingSelection() {
+    auto& sel = m_tools.selection;
+    if (!sel.active) return;
+    if (sel.lifted && sel.liftedFromCanvas && !sel.liftOrigCanvasPixels.empty()) {
+        m_canvas.WriteRegionRaw(sel.liftOrigRect, sel.liftOrigCanvasPixels);
+    }
+    sel.Reset();
+    Invalidate();
 }
 
 void AppWindow::CommitFloatingSelection() {
@@ -468,13 +548,37 @@ void AppWindow::CommitFloatingSelection() {
             std::clamp(sel.x + sel.w, 0, static_cast<int>(m_canvas.GetWidth())),
             std::clamp(sel.y + sel.h, 0, static_cast<int>(m_canvas.GetHeight()))
         };
-        if (dstRc.left < dstRc.right && dstRc.top < dstRc.bottom) {
+        RECT unionRc = dstRc;
+        if (sel.liftedFromCanvas) {
+            if (unionRc.left >= unionRc.right || unionRc.top >= unionRc.bottom) {
+                unionRc = sel.liftOrigRect;
+            } else {
+                unionRc.left   = std::min(unionRc.left,   sel.liftOrigRect.left);
+                unionRc.top    = std::min(unionRc.top,    sel.liftOrigRect.top);
+                unionRc.right  = std::max(unionRc.right,  sel.liftOrigRect.right);
+                unionRc.bottom = std::max(unionRc.bottom, sel.liftOrigRect.bottom);
+            }
+        }
+        if (unionRc.left < unionRc.right && unionRc.top < unionRc.bottom) {
             std::vector<uint32_t> before, after;
-            m_canvas.CopyRegion(dstRc, before);
+            m_canvas.CopyRegion(unionRc, before);
+            // Reconstruct exact pre-lift pixels inside `before` so the entire move/resize is 1 single Undo step
+            if (sel.liftedFromCanvas && !sel.liftOrigCanvasPixels.empty()) {
+                int uw = unionRc.right - unionRc.left;
+                int ow = sel.liftOrigRect.right - sel.liftOrigRect.left;
+                int oh = sel.liftOrigRect.bottom - sel.liftOrigRect.top;
+                int ox = sel.liftOrigRect.left - unionRc.left;
+                int oy = sel.liftOrigRect.top - unionRc.top;
+                for (int y = 0; y < oh; ++y) {
+                    std::memcpy(before.data() + static_cast<size_t>(oy + y) * uw + ox,
+                                sel.liftOrigCanvasPixels.data() + static_cast<size_t>(y) * ow,
+                                static_cast<size_t>(ow) * sizeof(uint32_t));
+                }
+            }
             m_canvas.CompositeRegion(sel.x, sel.y, sel.w, sel.h, sel.pixels,
                                      sel.useTransparentKey, sel.keyColor);
-            m_canvas.CopyRegion(dstRc, after);
-            m_history.PushPatch(dstRc, std::move(before), std::move(after));
+            m_canvas.CopyRegion(unionRc, after);
+            m_history.PushPatch(unionRc, std::move(before), std::move(after));
             MarkModified(true);
         }
     }
@@ -486,6 +590,12 @@ void AppWindow::DeleteSelection() {
     auto& sel = m_tools.selection;
     if (!sel.active) return;
     if (sel.lifted) {
+        if (sel.liftedFromCanvas && !sel.liftOrigCanvasPixels.empty()) {
+            std::vector<uint32_t> after;
+            m_canvas.CopyRegion(sel.liftOrigRect, after);
+            m_history.PushPatch(sel.liftOrigRect, std::move(sel.liftOrigCanvasPixels), std::move(after));
+            MarkModified(true);
+        }
         sel.Reset();
         Invalidate();
         return;
@@ -498,6 +608,39 @@ void AppWindow::DeleteSelection() {
     m_history.PushPatch(rc, std::move(before), std::move(after));
     sel.Reset();
     MarkModified(true);
+    Invalidate();
+}
+
+void AppWindow::FlipSelection(bool horizontal) {
+    auto& sel = m_tools.selection;
+    if (!sel.active || sel.w <= 0 || sel.h <= 0) return;
+    LiftFloatingSelectionIfNeeded();
+    if (horizontal) Canvas::FlipBufferHorizontal(sel.pixels, sel.w, sel.h);
+    else            Canvas::FlipBufferVertical(sel.pixels, sel.w, sel.h);
+    sel.BumpRevision();
+    Invalidate();
+}
+
+void AppWindow::RotateSelection90(bool cw) {
+    auto& sel = m_tools.selection;
+    if (!sel.active || sel.w <= 0 || sel.h <= 0) return;
+    LiftFloatingSelectionIfNeeded();
+    int cx = sel.x + sel.w / 2;
+    int cy = sel.y + sel.h / 2;
+    if (cw) Canvas::RotateBuffer90CW(sel.pixels, sel.w, sel.h);
+    else    Canvas::RotateBuffer90CCW(sel.pixels, sel.w, sel.h);
+    sel.x = cx - sel.w / 2;
+    sel.y = cy - sel.h / 2;
+    sel.BumpRevision();
+    Invalidate();
+}
+
+void AppWindow::NudgeSelection(int dx, int dy) {
+    auto& sel = m_tools.selection;
+    if (!sel.active || sel.w <= 0 || sel.h <= 0) return;
+    LiftFloatingSelectionIfNeeded();
+    sel.x += dx;
+    sel.y += dy;
     Invalidate();
 }
 
@@ -574,18 +717,67 @@ void AppWindow::PasteFromClipboard() {
         m_history.PushFull(bw, bh, std::move(before), m_canvas.GetWidth(), m_canvas.GetHeight(), std::move(after));
     }
 
+    D2D1_RECT_F vp = m_renderer.GetViewportRect();
+    POINT vpCenter = { static_cast<LONG>((vp.left + vp.right) * 0.5f), static_cast<LONG>((vp.top + vp.bottom) * 0.5f) };
+    float vcx = 0.0f, vcy = 0.0f;
+    m_renderer.ScreenToCanvas(vpCenter, m_canvas, m_state.zoom, m_state.panX, m_state.panY, vcx, vcy);
+
     m_tools.activeTool = ToolType::Select;
     auto& sel = m_tools.selection;
+    sel.Reset();
     sel.active = true;
     sel.lifted = true;
-    sel.x = 0;
-    sel.y = 0;
+    sel.liftedFromCanvas = false;
+    sel.x = std::clamp(static_cast<int>(std::floor(vcx - pw * 0.5f)), 0, std::max(0, static_cast<int>(m_canvas.GetWidth()) - static_cast<int>(pw)));
+    sel.y = std::clamp(static_cast<int>(std::floor(vcy - ph * 0.5f)), 0, std::max(0, static_cast<int>(m_canvas.GetHeight()) - static_cast<int>(ph)));
     sel.w = static_cast<int>(pw);
     sel.h = static_cast<int>(ph);
     sel.pixels = std::move(pix);
     sel.useTransparentKey = m_tools.transparentSelection;
     sel.keyColor = m_tools.secondaryColor;
+    sel.BumpRevision();
     MarkModified(true);
+    Invalidate();
+}
+
+void AppWindow::AutoGrowTextEditor() {
+    auto& ed = m_tools.textEditor;
+    if (!ed.active) return;
+    int needed = m_renderer.MeasureTextHeight(ed);
+    if (needed > ed.h) ed.h = needed;
+}
+
+void AppWindow::SelectTool(ToolType next) {
+    if (m_tools.activeTool == ToolType::Text && next != ToolType::Text) CommitTextEditor();
+    if (m_tools.activeTool == ToolType::Select && next != ToolType::Select) CommitFloatingSelection();
+    if (next != ToolType::Eyedropper) m_tools.previousTool = next;
+    m_tools.activeTool = next;
+    Invalidate();
+}
+
+void AppWindow::AdjustActiveToolSize(int delta) {
+    ToolType at = m_tools.activeTool;
+    if (at == ToolType::Pencil) {
+        m_tools.pencilSize = std::clamp(m_tools.pencilSize + delta, 1, 16);
+    } else if (at == ToolType::Brush) {
+        m_tools.brushSize = std::clamp(m_tools.brushSize + static_cast<float>(delta), 1.0f, 160.0f);
+    } else if (at == ToolType::Eraser) {
+        m_tools.eraserSize = std::clamp(m_tools.eraserSize + static_cast<float>(delta), 1.0f, 160.0f);
+    } else if (IsShapeTool(at)) {
+        m_tools.shapeStrokeWidth = std::clamp(m_tools.shapeStrokeWidth + static_cast<float>(delta), 1.0f, 32.0f);
+    } else if (at == ToolType::Text) {
+        m_tools.textEditor.fontSize = std::clamp(m_tools.textEditor.fontSize + static_cast<float>(delta * 2), 8.0f, 200.0f);
+        AutoGrowTextEditor();
+    }
+    Invalidate();
+}
+
+void AppWindow::ToggleRulers() {
+    m_state.showRulers = !m_state.showRulers;
+    m_renderer.SetRulersVisible(m_state.showRulers);
+    m_settings.showRulers = m_state.showRulers;
+    m_settings.Save();
+    ClampPan();
     Invalidate();
 }
 
@@ -649,7 +841,19 @@ void AppWindow::OpenResizeModal() {
     rm.origW = rm.width = m_canvas.GetWidth();
     rm.origH = rm.height = m_canvas.GetHeight();
     rm.unitPercent = false;
-    rm.activeField = 0;
+    rm.anchorMode = 0;
+    rm.activeField = 1;
+    rm.editBuffer = std::to_wstring(rm.width);
+    rm.selectAll = true;
+    bool hasTransCorner = false;
+    if (!m_canvas.IsEmpty()) {
+        int w = static_cast<int>(m_canvas.GetWidth()), h = static_cast<int>(m_canvas.GetHeight());
+        hasTransCorner = (Pixel::A(m_canvas.GetPixel(0, 0)) < 255) ||
+                         (Pixel::A(m_canvas.GetPixel(w - 1, 0)) < 255) ||
+                         (Pixel::A(m_canvas.GetPixel(0, h - 1)) < 255) ||
+                         (Pixel::A(m_canvas.GetPixel(w - 1, h - 1)) < 255);
+    }
+    rm.canvasFillMode = hasTransCorner ? 0 : 2;
     m_state.activeModal = ActiveModal::Resize;
     Invalidate();
 }
@@ -715,11 +919,11 @@ void AppWindow::UpdateContextSlider(POINT pt, int idx) {
     if (at == ToolType::Pencil) {
         m_tools.pencilSize = std::clamp(static_cast<int>(1 + t * 15.0f + 0.5f), 1, 16);
     } else if (at == ToolType::Brush) {
-        if (idx == 0) m_tools.brushSize = 1.0f + t * 159.0f;
+        if (idx == 0) m_tools.brushSize = 1.0f + 159.0f * t * t; // perceptual curve
         else if (idx == 1) m_tools.brushOpacity = t;
         else if (idx == 2) m_tools.brushHardness = t;
     } else if (at == ToolType::Eraser) {
-        m_tools.eraserSize = 1.0f + t * 159.0f;
+        m_tools.eraserSize = 1.0f + 159.0f * t * t; // perceptual curve
     } else if (at == ToolType::Fill) {
         m_tools.fillTolerance = static_cast<int>(t * 100.0f + 0.5f);
     } else if (IsShapeTool(at)) {
@@ -748,21 +952,166 @@ void AppWindow::UpdateExportQualitySlider(POINT pt) {
     Invalidate();
 }
 
+void AppWindow::ClampPan() {
+    float maxX = 0.0f, maxY = 0.0f;
+    m_renderer.GetMaxPan(m_canvas, m_state.zoom, maxX, maxY);
+    m_state.panX = std::clamp(m_state.panX, -maxX, maxX);
+    m_state.panY = std::clamp(m_state.panY, -maxY, maxY);
+}
+
+void AppWindow::UpdateScrollFromPoint(POINT pt, int axis) {
+    if (axis == 1) {
+        const auto& sb = m_renderer.GetScrollH();
+        if (!sb.visible) return;
+        float thumbW = sb.thumb.right - sb.thumb.left;
+        float avail = (sb.track.right - sb.track.left) - thumbW;
+        if (avail <= 1.0f) return;
+        float thumbLeft = pt.x - m_scrollDragThumbOffset;
+        float t = std::clamp((thumbLeft - sb.track.left) / avail, 0.0f, 1.0f);
+        m_state.panX = (0.5f - t) * 2.0f * sb.maxPan;
+        ClampPan();
+        Invalidate();
+    } else if (axis == 2) {
+        const auto& sb = m_renderer.GetScrollV();
+        if (!sb.visible) return;
+        float thumbH = sb.thumb.bottom - sb.thumb.top;
+        float avail = (sb.track.bottom - sb.track.top) - thumbH;
+        if (avail <= 1.0f) return;
+        float thumbTop = pt.y - m_scrollDragThumbOffset;
+        float t = std::clamp((thumbTop - sb.track.top) / avail, 0.0f, 1.0f);
+        m_state.panY = (0.5f - t) * 2.0f * sb.maxPan;
+        ClampPan();
+        Invalidate();
+    }
+}
+
+bool AppWindow::HandleSetCursor() {
+    auto handleCursor = [](int h) -> LPCWSTR {
+        if (h == 0 || h == 4) return IDC_SIZENWSE;
+        if (h == 2 || h == 6) return IDC_SIZENESW;
+        if (h == 1 || h == 5) return IDC_SIZENS;
+        return IDC_SIZEWE;
+    };
+
+    if (m_isPanning || m_spaceHeld || m_draggingSelMove || m_textDraggingMove) {
+        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+        return true;
+    }
+    if (m_canvasResizeHandle >= 0) {
+        SetCursor(LoadCursorW(nullptr, handleCursor(m_canvasResizeHandle)));
+        return true;
+    }
+    if (m_selResizeHandle >= 0) {
+        SetCursor(LoadCursorW(nullptr, handleCursor(m_selResizeHandle)));
+        return true;
+    }
+    if (m_textDraggingResize) {
+        SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
+        return true;
+    }
+
+    POINT pt = {};
+    GetCursorPos(&pt);
+    ScreenToClient(m_hWnd, &pt);
+    UiHitBox hit = m_renderer.HitTest(pt);
+
+    if (hit.id == UiHitId::CanvasHandle || hit.id == UiHitId::SelHandle) {
+        SetCursor(LoadCursorW(nullptr, handleCursor(hit.itemIndex)));
+        return true;
+    }
+    if (hit.id == UiHitId::TextBoxMove) {
+        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+        return true;
+    }
+    if (hit.id == UiHitId::TextBoxResize) {
+        SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
+        return true;
+    }
+    if (hit.id == UiHitId::PickerHexBox || hit.id == UiHitId::NewWBox || hit.id == UiHitId::NewHBox ||
+        hit.id == UiHitId::ResizeWBox || hit.id == UiHitId::ResizeHBox) {
+        SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+        return true;
+    }
+    if (hit.id == UiHitId::PickerCard || hit.id == UiHitId::NewCard || hit.id == UiHitId::ResizeCard ||
+        hit.id == UiHitId::ExpCard || hit.id == UiHitId::PrtCard || hit.id == UiHitId::RecCard || hit.id == UiHitId::HelpCard) {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return true;
+    }
+    if (hit.id != UiHitId::None) {
+        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        return true;
+    }
+
+    if (m_state.activeModal != ActiveModal::None) {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return true;
+    }
+
+    D2D1_RECT_F vp = m_renderer.GetViewportRect();
+    if (pt.x >= vp.left && pt.x < vp.right && pt.y >= vp.top && pt.y < vp.bottom) {
+        if (m_tools.activeTool == ToolType::Text) {
+            SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+            return true;
+        }
+        if (m_tools.activeTool == ToolType::Select && m_tools.selection.active) {
+            float cx = 0, cy = 0;
+            m_renderer.ScreenToCanvas(pt, m_canvas, m_state.zoom, m_state.panX, m_state.panY, cx, cy);
+            int ix = static_cast<int>(std::floor(cx));
+            int iy = static_cast<int>(std::floor(cy));
+            if (ix >= m_tools.selection.x && ix < m_tools.selection.x + m_tools.selection.w &&
+                iy >= m_tools.selection.y && iy < m_tools.selection.y + m_tools.selection.h) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                return true;
+            }
+        }
+        SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+        return true;
+    }
+
+    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    return true;
+}
+
+void AppWindow::ShowSelectionContextMenu(POINT clientPt) {
+    HMENU hMenu = CreatePopupMenu();
+    if (!hMenu) return;
+    AppendMenuW(hMenu, MF_STRING, IDM_EDIT_CUT,       L"Cu&t\tCtrl+X");
+    AppendMenuW(hMenu, MF_STRING, IDM_EDIT_COPY,      L"&Copy\tCtrl+C");
+    AppendMenuW(hMenu, MF_STRING, IDM_EDIT_PASTE,     L"&Paste\tCtrl+V");
+    AppendMenuW(hMenu, MF_STRING, IDM_EDIT_DELETE,    L"&Delete\tDel");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMenu, MF_STRING, IDM_IMG_CROP,       L"Cr&op to Selection");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMenu, MF_STRING, IDM_SEL_FLIPH,      L"Flip Selection &Horizontal");
+    AppendMenuW(hMenu, MF_STRING, IDM_SEL_FLIPV,      L"Flip Selection &Vertical");
+    AppendMenuW(hMenu, MF_STRING, IDM_SEL_ROT90,      L"Rotate Selection 90° CW");
+    AppendMenuW(hMenu, MF_STRING, IDM_SEL_ROT270,     L"Rotate Selection 90° CCW");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMenu, MF_STRING, IDM_EDIT_SELECTALL, L"Select &All\tCtrl+A");
+
+    POINT screenPt = clientPt;
+    ClientToScreen(m_hWnd, &screenPt);
+    UINT cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, screenPt.x, screenPt.y, 0, m_hWnd, nullptr);
+    DestroyMenu(hMenu);
+    if (cmd) HandleMenuCommand(cmd);
+}
+
 void AppWindow::ShowMenuPopup(UiHitId menuId, const D2D1_RECT_F& btnRect) {
     HMENU hMenu = CreatePopupMenu();
     if (!hMenu) return;
 
     if (menuId == UiHitId::MenuFile) {
-        AppendMenuW(hMenu, MF_STRING, IDM_FILE_NEW,    L"&New Canvas...\tCtrl+N");
-        AppendMenuW(hMenu, MF_STRING, IDM_FILE_OPEN,   L"&Open...\tCtrl+O");
-        AppendMenuW(hMenu, MF_STRING, IDM_FILE_RECENT, L"&Recent Files...\tCtrl+R");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_NEW,      L"&New Canvas...\tCtrl+N");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_NEW_CLIP, L"New from Clip&board\tCtrl+Shift+V");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_OPEN,     L"&Open...\tCtrl+O");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_RECENT,   L"&Recent Files...\tCtrl+R");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hMenu, MF_STRING, IDM_FILE_SAVE,   L"&Save\tCtrl+S");
-        AppendMenuW(hMenu, MF_STRING, IDM_FILE_SAVEAS, L"Save &As / Export...\tCtrl+Shift+S");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_SAVE,     L"&Save\tCtrl+S");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_SAVEAS,   L"Save &As / Export...\tCtrl+Shift+S");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hMenu, MF_STRING, IDM_FILE_PRINT,  L"&Print...\tCtrl+P");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_PRINT,    L"&Print...\tCtrl+P");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hMenu, MF_STRING, IDM_FILE_EXIT,   L"E&xit\tAlt+F4");
+        AppendMenuW(hMenu, MF_STRING, IDM_FILE_EXIT,     L"E&xit\tAlt+F4");
     } else if (menuId == UiHitId::MenuEdit) {
         AppendMenuW(hMenu, MF_STRING | (m_history.CanUndo() ? 0 : MF_GRAYED), IDM_EDIT_UNDO, L"&Undo\tCtrl+Z");
         AppendMenuW(hMenu, MF_STRING | (m_history.CanRedo() ? 0 : MF_GRAYED), IDM_EDIT_REDO, L"&Redo\tCtrl+Y");
@@ -780,6 +1129,7 @@ void AppWindow::ShowMenuPopup(UiHitId menuId, const D2D1_RECT_F& btnRect) {
         AppendMenuW(hMenu, MF_STRING, IDM_VIEW_ZOOMFIT, L"&Fit to Window");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING | (m_state.showGrid ? MF_CHECKED : 0), IDM_VIEW_GRID, L"Pixel &Grid\tCtrl+G");
+        AppendMenuW(hMenu, MF_STRING | (m_state.showRulers ? MF_CHECKED : 0), IDM_VIEW_RULERS, L"&Rulers\tCtrl+Shift+R");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING | (m_state.themeMode == ThemeMode::System ? MF_CHECKED : 0), IDM_VIEW_THEME_AUTO, L"Theme: Follow System");
         AppendMenuW(hMenu, MF_STRING | (m_state.themeMode == ThemeMode::Light  ? MF_CHECKED : 0), IDM_VIEW_THEME_LIGHT, L"Theme: Light");
@@ -819,8 +1169,9 @@ void AppWindow::HandleMenuCommand(UINT cmdId) {
     POINT vpCenter = { static_cast<LONG>((vp.left + vp.right) * 0.5f), static_cast<LONG>((vp.top + vp.bottom) * 0.5f) };
 
     switch (cmdId) {
-        case IDM_FILE_NEW:    OpenNewModal(); break;
-        case IDM_FILE_OPEN:   OpenFileDialog(); break;
+        case IDM_FILE_NEW:      OpenNewModal(); break;
+        case IDM_FILE_NEW_CLIP: NewFromClipboard(); break;
+        case IDM_FILE_OPEN:     OpenFileDialog(); break;
         case IDM_FILE_RECENT: OpenRecentModal(); break;
         case IDM_FILE_SAVE:   SaveDocument(false); break;
         case IDM_FILE_SAVEAS: OpenExportModal(); break;
@@ -845,6 +1196,7 @@ void AppWindow::HandleMenuCommand(UINT cmdId) {
             m_settings.Save();
             Invalidate();
             break;
+        case IDM_VIEW_RULERS: ToggleRulers(); break;
         case IDM_VIEW_THEME_AUTO:  m_state.themeMode = ThemeMode::System; m_settings.themeMode = ThemeMode::System; m_settings.Save(); ApplyTheme(); break;
         case IDM_VIEW_THEME_LIGHT: m_state.themeMode = ThemeMode::Light;  m_settings.themeMode = ThemeMode::Light;  m_settings.Save(); ApplyTheme(); break;
         case IDM_VIEW_THEME_DARK:  m_state.themeMode = ThemeMode::Dark;   m_settings.themeMode = ThemeMode::Dark;   m_settings.Save(); ApplyTheme(); break;
@@ -860,6 +1212,11 @@ void AppWindow::HandleMenuCommand(UINT cmdId) {
         case IDM_IMG_CLEAR_TRANS: ClearCanvas(0x00000000u); break;
         case IDM_IMG_CLEAR_WHITE: ClearCanvas(0xFFFFFFFFu); break;
 
+        case IDM_SEL_FLIPH:  FlipSelection(true); break;
+        case IDM_SEL_FLIPV:  FlipSelection(false); break;
+        case IDM_SEL_ROT90:  RotateSelection90(true); break;
+        case IDM_SEL_ROT270: RotateSelection90(false); break;
+
         case IDM_HELP_SHORTCUTS: OpenHelpModal(); break;
         case IDM_HELP_REGISTER:
             RegisterShellAssociations();
@@ -871,7 +1228,7 @@ void AppWindow::HandleMenuCommand(UINT cmdId) {
             break;
         case IDM_HELP_ABOUT:
             MessageBoxW(m_hWnd,
-                        L"LightPaint v1.0\n\nUltra-fast, portable, zero-dependency Windows Paint alternative.\n"
+                        L"LightPaint v1.1\n\nUltra-fast, portable, zero-dependency Windows Paint alternative.\n"
                         L"Built with C++20, Direct2D 1.1, DirectWrite, and WIC.\n\nMIT License",
                         L"About LightPaint", MB_OK | MB_ICONINFORMATION);
             break;
@@ -899,25 +1256,36 @@ void AppWindow::HandleUiClick(const UiHitBox& hit, bool rightButton) {
         case UiHitId::QuickPrint: OpenPrintModal(); break;
         case UiHitId::QuickTheme: CycleThemeMode(); break;
 
-        case UiHitId::ToolBtn: {
-            ToolType next = static_cast<ToolType>(hit.itemIndex);
-            if (m_tools.activeTool == ToolType::Text && next != ToolType::Text) CommitTextEditor();
-            if (m_tools.activeTool == ToolType::Select && next != ToolType::Select) CommitFloatingSelection();
-            if (next != ToolType::Eyedropper) m_tools.previousTool = next;
-            m_tools.activeTool = next;
-            Invalidate();
+        case UiHitId::ToolBtn:
+            SelectTool(static_cast<ToolType>(hit.itemIndex));
             break;
-        }
         case UiHitId::CtxToggle1:
-            if (m_tools.activeTool == ToolType::Eraser) m_tools.eraserRound = !m_tools.eraserRound;
+            if (m_tools.activeTool == ToolType::Pencil) {
+                m_tools.pencilAntiAlias = !m_tools.pencilAntiAlias;
+                m_settings.pencilAntiAlias = m_tools.pencilAntiAlias;
+                m_settings.Save();
+            } else if (m_tools.activeTool == ToolType::Eraser) m_tools.eraserRound = (hit.itemIndex == 0);
             else if (IsShapeTool(m_tools.activeTool)) m_tools.shapeStyle = static_cast<ShapeStyle>(hit.itemIndex);
-            else if (m_tools.activeTool == ToolType::Select) m_tools.transparentSelection = !m_tools.transparentSelection;
-            else if (m_tools.activeTool == ToolType::Text) m_tools.textEditor.bold = !m_tools.textEditor.bold;
+            else if (m_tools.activeTool == ToolType::Select) {
+                m_tools.transparentSelection = !m_tools.transparentSelection;
+                if (m_tools.selection.active) {
+                    m_tools.selection.useTransparentKey = m_tools.transparentSelection;
+                    m_tools.selection.keyColor = m_tools.secondaryColor;
+                    m_tools.selection.BumpRevision();
+                }
+            } else if (m_tools.activeTool == ToolType::Text) {
+                m_tools.textEditor.bold = !m_tools.textEditor.bold;
+                AutoGrowTextEditor();
+            } else if (m_tools.activeTool == ToolType::Eyedropper) {
+                m_tools.eyedropperAutoReturn = !m_tools.eyedropperAutoReturn;
+                m_settings.eyedropperAutoReturn = m_tools.eyedropperAutoReturn;
+                m_settings.Save();
+            }
             Invalidate();
             break;
         case UiHitId::CtxToggle2:
             if (m_tools.activeTool == ToolType::Eraser)
-                m_tools.eraserMode = (m_tools.eraserMode == EraserMode::Transparent) ? EraserMode::SecondaryColor : EraserMode::Transparent;
+                m_tools.eraserMode = (hit.itemIndex == 0) ? EraserMode::Transparent : EraserMode::SecondaryColor;
             else if (IsShapeTool(m_tools.activeTool)) m_tools.shapeAntiAlias = !m_tools.shapeAntiAlias;
             else if (m_tools.activeTool == ToolType::Text) m_tools.textEditor.italic = !m_tools.textEditor.italic;
             Invalidate();
@@ -933,20 +1301,45 @@ void AppWindow::HandleUiClick(const UiHitBox& hit, bool rightButton) {
         case UiHitId::CtxBtn2:
             if (m_tools.activeTool == ToolType::Select) DeleteSelection();
             break;
+        case UiHitId::CtxSelectAll:
+            SelectAll();
+            break;
+        case UiHitId::CtxZoomPreset:
+            switch (hit.itemIndex) {
+                case 0: ResetViewFit(); break;
+                case 1: SetZoomCentered(0.5f, vpCenter); break;
+                case 2: SetZoomCentered(1.0f, vpCenter); break;
+                case 3: SetZoomCentered(2.0f, vpCenter); break;
+                case 4: SetZoomCentered(4.0f, vpCenter); break;
+                default: break;
+            }
+            break;
         case UiHitId::CtxFontCycle: {
             const auto& fams = ToolState::GetFontFamilies();
-            size_t idx = 0;
-            for (size_t i = 0; i < fams.size(); ++i) if (fams[i] == m_tools.textEditor.fontFamily) idx = (i + 1) % fams.size();
-            m_tools.textEditor.fontFamily = fams[idx];
-            Invalidate();
+            HMENU hMenu = CreatePopupMenu();
+            for (size_t i = 0; i < fams.size(); ++i) {
+                UINT flags = MF_STRING | (fams[i] == m_tools.textEditor.fontFamily ? MF_CHECKED : 0);
+                AppendMenuW(hMenu, flags, 2000 + static_cast<UINT_PTR>(i), fams[i].c_str());
+            }
+            POINT pt = { static_cast<LONG>(hit.rect.left), static_cast<LONG>(hit.rect.bottom) };
+            ClientToScreen(m_hWnd, &pt);
+            UINT cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, m_hWnd, nullptr);
+            DestroyMenu(hMenu);
+            if (cmd >= 2000 && (cmd - 2000) < fams.size()) {
+                m_tools.textEditor.fontFamily = fams[cmd - 2000];
+                AutoGrowTextEditor();
+                Invalidate();
+            }
             break;
         }
         case UiHitId::CtxSizeMinus:
             m_tools.textEditor.fontSize = std::max(8.0f, m_tools.textEditor.fontSize - 2.0f);
+            AutoGrowTextEditor();
             Invalidate();
             break;
         case UiHitId::CtxSizePlus:
             m_tools.textEditor.fontSize = std::min(200.0f, m_tools.textEditor.fontSize + 2.0f);
+            AutoGrowTextEditor();
             Invalidate();
             break;
         case UiHitId::ColorSlot1: m_tools.editingColorSlot = 0; Invalidate(); break;
@@ -954,28 +1347,56 @@ void AppWindow::HandleUiClick(const UiHitBox& hit, bool rightButton) {
         case UiHitId::ColorSwap:
             std::swap(m_tools.primaryColor, m_tools.secondaryColor);
             if (m_tools.textEditor.active) m_tools.textEditor.color = m_tools.primaryColor;
+            if (m_tools.selection.active && m_tools.selection.useTransparentKey) {
+                m_tools.selection.keyColor = m_tools.secondaryColor;
+                m_tools.selection.BumpRevision();
+            }
             Invalidate();
             break;
-        case UiHitId::PaletteSwatch: {
-            const auto& pal = ToolState::GetDefaultPalette();
-            if (hit.itemIndex >= 0 && hit.itemIndex < static_cast<int>(pal.size())) {
-                uint32_t c = pal[hit.itemIndex];
-                if (rightButton || m_tools.editingColorSlot == 1) m_tools.secondaryColor = c;
-                else m_tools.primaryColor = c;
-                if (m_tools.textEditor.active && !rightButton && m_tools.editingColorSlot == 0) {
-                    m_tools.textEditor.color = c;
+        case UiHitId::PaletteSwatch:
+        case UiHitId::RecentColorSwatch: {
+            uint32_t c = 0;
+            bool valid = false;
+            if (hit.id == UiHitId::PaletteSwatch) {
+                const auto& pal = ToolState::GetDefaultPalette();
+                if (hit.itemIndex >= 0 && hit.itemIndex < static_cast<int>(pal.size())) { c = pal[hit.itemIndex]; valid = true; }
+            } else if (hit.itemIndex >= 0 && hit.itemIndex < static_cast<int>(m_tools.recentColors.size())) {
+                c = m_tools.recentColors[hit.itemIndex]; valid = true;
+            }
+            if (valid) {
+                if (rightButton) {
+                    m_tools.secondaryColor = c;
+                    if (m_tools.selection.active && m_tools.selection.useTransparentKey) {
+                        m_tools.selection.keyColor = c;
+                        m_tools.selection.BumpRevision();
+                    }
+                } else if (m_tools.editingColorSlot == 1) {
+                    m_tools.secondaryColor = c;
+                    if (m_tools.selection.active && m_tools.selection.useTransparentKey) {
+                        m_tools.selection.keyColor = c;
+                        m_tools.selection.BumpRevision();
+                    }
+                } else {
+                    m_tools.primaryColor = c;
+                    if (m_tools.textEditor.active) m_tools.textEditor.color = c;
                 }
                 Invalidate();
             }
             break;
         }
         case UiHitId::ColorEditBtn:   OpenColorPicker(); break;
+        case UiHitId::QuickImgResize: OpenResizeModal(); break;
+        case UiHitId::QuickImgCrop:   CropToSelection(); break;
+        case UiHitId::QuickImgRotCW:  HandleMenuCommand(IDM_IMG_ROT90); break;
+        case UiHitId::QuickImgFlipH:  HandleMenuCommand(IDM_IMG_FLIPH); break;
+        case UiHitId::QuickImgFlipV:  HandleMenuCommand(IDM_IMG_FLIPV); break;
         case UiHitId::StatusGrid:
             m_state.showGrid = !m_state.showGrid;
             m_settings.showGrid = m_state.showGrid;
             m_settings.Save();
             Invalidate();
             break;
+        case UiHitId::StatusRulers:  ToggleRulers(); break;
         case UiHitId::StatusZoomFit: ResetViewFit(); break;
         case UiHitId::StatusZoom100: m_state.panX = 0; m_state.panY = 0; m_state.zoom = 1.0f; Invalidate(); break;
         case UiHitId::StatusZoomOut: SetZoomCentered(m_state.zoom / 1.25f, vpCenter); break;
@@ -1003,11 +1424,16 @@ void AppWindow::HandleModalClick(const UiHitBox& hit, POINT pt) {
         } else if (hit.id == UiHitId::PickerApply) {
             uint32_t col = ColorConv::HsvaToBgra(m_state.colorPicker.hsva);
             if (m_state.colorPicker.editingHex) ColorConv::HexToBgra(m_state.colorPicker.hexBuffer, col);
+            m_tools.AddRecentColor(col);
             if (m_tools.editingColorSlot == 0) {
                 m_tools.primaryColor = col;
                 if (m_tools.textEditor.active) m_tools.textEditor.color = col;
             } else {
                 m_tools.secondaryColor = col;
+                if (m_tools.selection.active && m_tools.selection.useTransparentKey) {
+                    m_tools.selection.keyColor = col;
+                    m_tools.selection.BumpRevision();
+                }
             }
             CloseModal();
         }
@@ -1040,52 +1466,107 @@ void AppWindow::HandleModalClick(const UiHitBox& hit, POINT pt) {
     } else if (m == ActiveModal::Resize) {
         auto& rm = m_state.resizeModal;
         auto commitField = [&]() {
-            if (rm.activeField == 1 && !rm.editBuffer.empty()) {
-                uint32_t v = std::clamp<uint32_t>(_wtoi(rm.editBuffer.c_str()), 1, rm.unitPercent ? 1000 : 16384);
-                rm.width = v;
-                if (rm.lockAspect) {
-                    if (rm.unitPercent) rm.height = v;
-                    else rm.height = std::max<uint32_t>(1, static_cast<uint32_t>(static_cast<double>(v) * rm.origH / rm.origW + 0.5));
-                }
-            } else if (rm.activeField == 2 && !rm.editBuffer.empty()) {
-                uint32_t v = std::clamp<uint32_t>(_wtoi(rm.editBuffer.c_str()), 1, rm.unitPercent ? 1000 : 16384);
-                rm.height = v;
-                if (rm.lockAspect) {
-                    if (rm.unitPercent) rm.width = v;
-                    else rm.width = std::max<uint32_t>(1, static_cast<uint32_t>(static_cast<double>(v) * rm.origW / rm.origH + 0.5));
-                }
+            if (rm.activeField != 0 && !rm.editBuffer.empty()) {
+                int pv = _wtoi(rm.editBuffer.c_str());
+                if (pv > 0) ApplyResizeFieldValue(rm, rm.activeField, static_cast<uint32_t>(pv));
             }
-            rm.activeField = 0; rm.editBuffer.clear();
+            rm.activeField = 0;
+            rm.editBuffer.clear();
+            rm.selectAll = false;
         };
+        int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
         if (hit.id == UiHitId::ResizeClose) { CloseModal(); return; }
         if (hit.id == UiHitId::ResizeModeImage)  { rm.resizeImage = true; Invalidate(); }
         else if (hit.id == UiHitId::ResizeModeCanvas) { rm.resizeImage = false; Invalidate(); }
         else if (hit.id == UiHitId::ResizeUnitPx && rm.unitPercent) {
             commitField();
             rm.unitPercent = false;
-            rm.width = std::max<uint32_t>(1, static_cast<uint32_t>(rm.origW * (rm.width / 100.0) + 0.5));
-            rm.height = std::max<uint32_t>(1, static_cast<uint32_t>(rm.origH * (rm.height / 100.0) + 0.5));
+            rm.width = std::clamp<uint32_t>(static_cast<uint32_t>(rm.origW * (rm.width / 100.0) + 0.5), 1u, 8192u);
+            rm.height = std::clamp<uint32_t>(static_cast<uint32_t>(rm.origH * (rm.height / 100.0) + 0.5), 1u, 8192u);
+            rm.activeField = 1;
+            rm.editBuffer = std::to_wstring(rm.width);
+            rm.selectAll = true;
             Invalidate();
         } else if (hit.id == UiHitId::ResizeUnitPct && !rm.unitPercent) {
             commitField();
             rm.unitPercent = true;
-            rm.width = std::max<uint32_t>(1, static_cast<uint32_t>((rm.width * 100.0) / rm.origW + 0.5));
-            rm.height = std::max<uint32_t>(1, static_cast<uint32_t>((rm.height * 100.0) / rm.origH + 0.5));
+            rm.width = std::clamp<uint32_t>(static_cast<uint32_t>((rm.width * 100.0) / std::max<uint32_t>(1, rm.origW) + 0.5), 1u, 1000u);
+            rm.height = std::clamp<uint32_t>(static_cast<uint32_t>((rm.height * 100.0) / std::max<uint32_t>(1, rm.origH) + 0.5), 1u, 1000u);
+            rm.activeField = 1;
+            rm.editBuffer = std::to_wstring(rm.width);
+            rm.selectAll = true;
             Invalidate();
-        } else if (hit.id == UiHitId::ResizeLock) { rm.lockAspect = !rm.lockAspect; Invalidate(); }
-        else if (hit.id == UiHitId::ResizeBicubic) { rm.bicubic = true; Invalidate(); }
+        } else if (hit.id == UiHitId::ResizeLock) {
+            rm.lockAspect = !rm.lockAspect;
+            if (rm.lockAspect) {
+                ApplyResizeFieldValue(rm, 1, rm.width);
+                if (rm.activeField == 2) rm.editBuffer = std::to_wstring(rm.height);
+            }
+            Invalidate();
+        } else if (hit.id == UiHitId::ResizeWUp)   { StepResizeField(rm, 1,  step); Invalidate(); }
+        else if (hit.id == UiHitId::ResizeWDown)   { StepResizeField(rm, 1, -step); Invalidate(); }
+        else if (hit.id == UiHitId::ResizeHUp)     { StepResizeField(rm, 2,  step); Invalidate(); }
+        else if (hit.id == UiHitId::ResizeHDown)   { StepResizeField(rm, 2, -step); Invalidate(); }
+        else if (hit.id == UiHitId::ResizePreset) {
+            static const uint32_t kPcts[5] = { 25, 50, 75, 150, 200 };
+            if (hit.itemIndex >= 0 && hit.itemIndex < 5) {
+                uint32_t pct = kPcts[hit.itemIndex];
+                if (rm.unitPercent) {
+                    rm.width = rm.height = pct;
+                } else {
+                    rm.width = std::clamp<uint32_t>(static_cast<uint32_t>(rm.origW * (pct / 100.0) + 0.5), 1u, 8192u);
+                    rm.height = std::clamp<uint32_t>(static_cast<uint32_t>(rm.origH * (pct / 100.0) + 0.5), 1u, 8192u);
+                }
+                if (rm.activeField == 1) rm.editBuffer = std::to_wstring(rm.width);
+                else if (rm.activeField == 2) rm.editBuffer = std::to_wstring(rm.height);
+                rm.selectAll = true;
+            }
+            Invalidate();
+        } else if (hit.id == UiHitId::ResizeAnchor) {
+            rm.anchorMode = std::clamp(hit.itemIndex, 0, 2);
+            Invalidate();
+        } else if (hit.id == UiHitId::ResizeReset) {
+            rm.width = rm.unitPercent ? 100u : rm.origW;
+            rm.height = rm.unitPercent ? 100u : rm.origH;
+            if (rm.activeField == 1) rm.editBuffer = std::to_wstring(rm.width);
+            else if (rm.activeField == 2) rm.editBuffer = std::to_wstring(rm.height);
+            rm.selectAll = true;
+            Invalidate();
+        } else if (hit.id == UiHitId::ResizeBicubic) { rm.bicubic = true; Invalidate(); }
         else if (hit.id == UiHitId::ResizeNearest) { rm.bicubic = false; Invalidate(); }
-        else if (hit.id == UiHitId::ResizeWBox) { commitField(); rm.activeField = 1; rm.editBuffer = std::to_wstring(rm.width); Invalidate(); }
-        else if (hit.id == UiHitId::ResizeHBox) { commitField(); rm.activeField = 2; rm.editBuffer = std::to_wstring(rm.height); Invalidate(); }
-        else if (hit.id == UiHitId::ResizeApply) {
+        else if (hit.id == UiHitId::ResizeFillTrans)  { rm.canvasFillMode = 0; Invalidate(); }
+        else if (hit.id == UiHitId::ResizeFillWhite)  { rm.canvasFillMode = 1; Invalidate(); }
+        else if (hit.id == UiHitId::ResizeFillColor2) { rm.canvasFillMode = 2; Invalidate(); }
+        else if (hit.id == UiHitId::ResizeWBox) {
+            commitField();
+            rm.activeField = 1;
+            rm.editBuffer = std::to_wstring(rm.width);
+            rm.selectAll = true;
+            Invalidate();
+        } else if (hit.id == UiHitId::ResizeHBox) {
+            commitField();
+            rm.activeField = 2;
+            rm.editBuffer = std::to_wstring(rm.height);
+            rm.selectAll = true;
+            Invalidate();
+        } else if (hit.id == UiHitId::ResizeApply) {
             commitField();
             uint32_t nw = rm.unitPercent ? std::max<uint32_t>(1, static_cast<uint32_t>(rm.origW * (rm.width / 100.0) + 0.5)) : rm.width;
             uint32_t nh = rm.unitPercent ? std::max<uint32_t>(1, static_cast<uint32_t>(rm.origH * (rm.height / 100.0) + 0.5)) : rm.height;
             nw = std::clamp<uint32_t>(nw, 1, 8192);
             nh = std::clamp<uint32_t>(nh, 1, 8192);
+            uint32_t fillCol = (rm.canvasFillMode == 0) ? 0x00000000u
+                : (rm.canvasFillMode == 1 ? 0xFFFFFFFFu : m_tools.secondaryColor);
+            int offX = 0, offY = 0;
+            if (!rm.resizeImage) {
+                int dx = static_cast<int>(nw) - static_cast<int>(rm.origW);
+                int dy = static_cast<int>(nh) - static_cast<int>(rm.origH);
+                if (rm.anchorMode == 1)      { offX = dx / 2; offY = dy / 2; }
+                else if (rm.anchorMode == 2) { offX = dx;     offY = dy; }
+            }
             PushFullAndTransform([&]() {
                 if (rm.resizeImage) m_canvas.ResizeImage(nw, nh, rm.bicubic);
-                else m_canvas.ResizeCanvas(nw, nh, 0x00000000u);
+                else m_canvas.ResizeCanvasAnchored(nw, nh, offX, offY, fillCol);
             });
             CloseModal();
             ResetViewFit();
@@ -1166,15 +1647,56 @@ void AppWindow::HandleModalChar(wchar_t ch) {
         else if (ch >= L'0' && ch <= L'9' && buf.size() < 5) buf.push_back(ch);
         Invalidate();
     } else if (m_state.activeModal == ActiveModal::Resize && m_state.resizeModal.activeField != 0) {
-        auto& buf = m_state.resizeModal.editBuffer;
-        if (ch == L'\b') { if (!buf.empty()) buf.pop_back(); }
-        else if (ch >= L'0' && ch <= L'9' && buf.size() < 5) buf.push_back(ch);
+        auto& rm = m_state.resizeModal;
+        auto& buf = rm.editBuffer;
+        if (ch == L'\b') {
+            if (rm.selectAll) { buf.clear(); rm.selectAll = false; }
+            else if (!buf.empty()) buf.pop_back();
+        } else if (ch >= L'0' && ch <= L'9') {
+            if (rm.selectAll) { buf.clear(); rm.selectAll = false; }
+            if (buf.size() < 5) buf.push_back(ch);
+        }
+        if (!buf.empty()) {
+            int pv = _wtoi(buf.c_str());
+            if (pv > 0) ApplyResizeFieldValue(rm, rm.activeField, static_cast<uint32_t>(pv));
+        }
         Invalidate();
     }
 }
 
 void AppWindow::HandleModalKeyDown(WPARAM vk) {
     if (vk == VK_ESCAPE) { CloseModal(); return; }
+    if (m_state.activeModal == ActiveModal::Resize) {
+        auto& rm = m_state.resizeModal;
+        int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
+        if (vk == VK_UP) {
+            StepResizeField(rm, rm.activeField == 2 ? 2 : 1, step);
+            Invalidate();
+            return;
+        }
+        if (vk == VK_DOWN) {
+            StepResizeField(rm, rm.activeField == 2 ? 2 : 1, -step);
+            Invalidate();
+            return;
+        }
+        if (vk == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) && rm.activeField != 0) {
+            rm.selectAll = true;
+            Invalidate();
+            return;
+        }
+    }
+    if (vk == VK_TAB) {
+        if (m_state.activeModal == ActiveModal::NewCanvas) {
+            UiHitId target = (m_state.newModal.activeField == 1) ? UiHitId::NewHBox : UiHitId::NewWBox;
+            HandleModalClick(UiHitBox{ target, -1, {} }, POINT{});
+            return;
+        }
+        if (m_state.activeModal == ActiveModal::Resize) {
+            UiHitId target = (m_state.resizeModal.activeField == 1) ? UiHitId::ResizeHBox : UiHitId::ResizeWBox;
+            HandleModalClick(UiHitBox{ target, -1, {} }, POINT{});
+            return;
+        }
+    }
     if (vk == VK_RETURN) {
         if (m_state.activeModal == ActiveModal::NewCanvas) {
             HandleModalClick(UiHitBox{ UiHitId::NewCreate, -1, {} }, POINT{});
@@ -1203,9 +1725,12 @@ void AppWindow::HandleCanvasMouseDown(POINT pt, bool rightButton) {
     if (m_tools.activeTool == ToolType::Eyedropper) {
         if (ix >= 0 && iy >= 0 && ix < static_cast<int>(m_canvas.GetWidth()) && iy < static_cast<int>(m_canvas.GetHeight())) {
             uint32_t sampled = m_canvas.SamplePixel(ix, iy);
+            m_tools.AddRecentColor(sampled);
             if (rightButton) m_tools.secondaryColor = sampled;
             else m_tools.primaryColor = sampled;
-            m_tools.activeTool = m_tools.previousTool;
+            if (m_tools.eyedropperAutoReturn) {
+                m_tools.activeTool = m_tools.previousTool;
+            }
             Invalidate();
         }
         return;
@@ -1222,13 +1747,33 @@ void AppWindow::HandleCanvasMouseDown(POINT pt, bool rightButton) {
         return;
     }
 
+    bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
     if (m_tools.activeTool == ToolType::Pencil) {
         m_isDrawing = true;
         m_drawRightButton = rightButton;
-        m_lastDrawX = static_cast<float>(ix);
-        m_lastDrawY = static_cast<float>(iy);
         m_canvas.BeginStroke(false);
-        m_canvas.DrawPencilSegment(ix, iy, ix, iy, col, m_tools.pencilSize);
+        if (m_tools.pencilAntiAlias) {
+            float diam = static_cast<float>(m_tools.pencilSize);
+            if (shiftDown && m_tools.hasLastStrokeEnd) {
+                m_canvas.DrawBrushSegment(m_tools.lastStrokeEndX, m_tools.lastStrokeEndY, cx, cy, col, diam, 1.0f, 1.0f);
+            } else {
+                m_canvas.DrawBrushSegment(cx, cy, cx, cy, col, diam, 1.0f, 1.0f);
+            }
+            m_lastDrawX = m_strokeMidX = m_strokeCtrlX = cx;
+            m_lastDrawY = m_strokeMidY = m_strokeCtrlY = cy;
+        } else {
+            if (shiftDown && m_tools.hasLastStrokeEnd) {
+                m_canvas.DrawPencilSegment(static_cast<int>(std::floor(m_tools.lastStrokeEndX)),
+                                           static_cast<int>(std::floor(m_tools.lastStrokeEndY)),
+                                           ix, iy, col, m_tools.pencilSize);
+            } else {
+                m_canvas.DrawPencilSegment(ix, iy, ix, iy, col, m_tools.pencilSize);
+            }
+            m_lastDrawX = m_strokeMidX = m_strokeCtrlX = static_cast<float>(ix) + 0.5f;
+            m_lastDrawY = m_strokeMidY = m_strokeCtrlY = static_cast<float>(iy) + 0.5f;
+        }
+        m_strokeMoved = false;
         SetCapture(m_hWnd);
         Invalidate();
         return;
@@ -1237,10 +1782,16 @@ void AppWindow::HandleCanvasMouseDown(POINT pt, bool rightButton) {
     if (m_tools.activeTool == ToolType::Brush) {
         m_isDrawing = true;
         m_drawRightButton = rightButton;
-        m_lastDrawX = cx;
-        m_lastDrawY = cy;
         m_canvas.BeginStroke(false);
-        m_canvas.DrawBrushSegment(cx, cy, cx, cy, col, m_tools.brushSize, m_tools.brushHardness, m_tools.brushOpacity);
+        if (shiftDown && m_tools.hasLastStrokeEnd) {
+            m_canvas.DrawBrushSegment(m_tools.lastStrokeEndX, m_tools.lastStrokeEndY, cx, cy,
+                                      col, m_tools.brushSize, m_tools.brushHardness, m_tools.brushOpacity);
+        } else {
+            m_canvas.DrawBrushSegment(cx, cy, cx, cy, col, m_tools.brushSize, m_tools.brushHardness, m_tools.brushOpacity);
+        }
+        m_lastDrawX = m_strokeMidX = m_strokeCtrlX = cx;
+        m_lastDrawY = m_strokeMidY = m_strokeCtrlY = cy;
+        m_strokeMoved = false;
         SetCapture(m_hWnd);
         Invalidate();
         return;
@@ -1249,11 +1800,17 @@ void AppWindow::HandleCanvasMouseDown(POINT pt, bool rightButton) {
     if (m_tools.activeTool == ToolType::Eraser) {
         m_isDrawing = true;
         m_drawRightButton = rightButton;
-        m_lastDrawX = cx;
-        m_lastDrawY = cy;
         bool toTrans = (m_tools.eraserMode == EraserMode::Transparent);
         m_canvas.BeginStroke(toTrans);
-        m_canvas.DrawEraserSegment(cx, cy, cx, cy, m_tools.eraserSize, m_tools.eraserRound, toTrans, m_tools.secondaryColor);
+        if (shiftDown && m_tools.hasLastStrokeEnd) {
+            m_canvas.DrawEraserSegment(m_tools.lastStrokeEndX, m_tools.lastStrokeEndY, cx, cy,
+                                       m_tools.eraserSize, m_tools.eraserRound, toTrans, m_tools.secondaryColor);
+        } else {
+            m_canvas.DrawEraserSegment(cx, cy, cx, cy, m_tools.eraserSize, m_tools.eraserRound, toTrans, m_tools.secondaryColor);
+        }
+        m_lastDrawX = m_strokeMidX = m_strokeCtrlX = cx;
+        m_lastDrawY = m_strokeMidY = m_strokeCtrlY = cy;
+        m_strokeMoved = false;
         SetCapture(m_hWnd);
         Invalidate();
         return;
@@ -1280,6 +1837,10 @@ void AppWindow::HandleCanvasMouseDown(POINT pt, bool rightButton) {
     if (m_tools.activeTool == ToolType::Select) {
         auto& sel = m_tools.selection;
         if (sel.active && ix >= sel.x && ix < sel.x + sel.w && iy >= sel.y && iy < sel.y + sel.h) {
+            if (rightButton) {
+                ShowSelectionContextMenu(pt);
+                return;
+            }
             LiftFloatingSelectionIfNeeded();
             m_draggingSelMove = true;
             m_selDragStartX = ix;
@@ -1289,6 +1850,7 @@ void AppWindow::HandleCanvasMouseDown(POINT pt, bool rightButton) {
             SetCapture(m_hWnd);
             return;
         }
+        if (rightButton) return;
         CommitFloatingSelection();
         m_draggingSelCreate = true;
         m_selDragStartX = std::clamp(ix, 0, static_cast<int>(m_canvas.GetWidth()));
@@ -1343,9 +1905,26 @@ void AppWindow::HandleCanvasMouseMove(POINT pt) {
         int ch = static_cast<int>(m_canvas.GetHeight());
         RECT r = { 0, 0, cw, ch };
         int h = m_canvasResizeHandle;
-        if (h == 2 || h == 3 || h == 4) r.right = std::max(1, cw + dx);
-        if (h == 4 || h == 5 || h == 6) r.bottom = std::max(1, ch + dy);
+        if (h == 0 || h == 6 || h == 7) r.left   = std::min<LONG>(cw - 1, dx);
+        if (h == 2 || h == 3 || h == 4) r.right  = std::max<LONG>(r.left + 1, cw + dx);
+        if (h == 0 || h == 1 || h == 2) r.top    = std::min<LONG>(ch - 1, dy);
+        if (h == 4 || h == 5 || h == 6) r.bottom = std::max<LONG>(r.top + 1, ch + dy);
         m_state.resizePreviewRect = r;
+        Invalidate();
+        return;
+    }
+
+    if (m_textDraggingMove && m_tools.textEditor.active) {
+        m_tools.textEditor.x = m_textOrigX + (ix - m_textDragStartX);
+        m_tools.textEditor.y = m_textOrigY + (iy - m_textDragStartY);
+        Invalidate();
+        return;
+    }
+
+    if (m_textDraggingResize && m_tools.textEditor.active) {
+        m_tools.textEditor.w = std::max(60, m_textOrigW + (ix - m_textDragStartX));
+        m_tools.textEditor.h = std::max(36, m_textOrigH + (iy - m_textDragStartY));
+        AutoGrowTextEditor();
         Invalidate();
         return;
     }
@@ -1359,6 +1938,25 @@ void AppWindow::HandleCanvasMouseMove(POINT pt) {
         if (h == 2 || h == 3 || h == 4) r.right = std::max(r.left + 1, r.right + dx);
         if (h == 0 || h == 1 || h == 2) r.top = std::min(r.bottom - 1, r.top + dy);
         if (h == 4 || h == 5 || h == 6) r.bottom = std::max(r.top + 1, r.bottom + dy);
+
+        int origW = m_selOrigRect.right - m_selOrigRect.left;
+        int origH = m_selOrigRect.bottom - m_selOrigRect.top;
+        bool isCorner = (h == 0 || h == 2 || h == 4 || h == 6);
+        if ((GetKeyState(VK_SHIFT) & 0x8000) && isCorner && origW > 0 && origH > 0) {
+            float aspect = static_cast<float>(origW) / static_cast<float>(origH);
+            int curW = std::max<int>(1, r.right - r.left);
+            int curH = std::max<int>(1, r.bottom - r.top);
+            if (static_cast<float>(curW) / static_cast<float>(origW) >= static_cast<float>(curH) / static_cast<float>(origH)) {
+                curH = std::max<int>(1, static_cast<int>(std::lround(curW / aspect)));
+            } else {
+                curW = std::max<int>(1, static_cast<int>(std::lround(curH * aspect)));
+            }
+            if (h == 0 || h == 6) r.left = r.right - curW;
+            else                  r.right = r.left + curW;
+            if (h == 0 || h == 2) r.top = r.bottom - curH;
+            else                  r.bottom = r.top + curH;
+        }
+
         m_tools.selection.x = r.left;
         m_tools.selection.y = r.top;
         m_tools.selection.w = r.right - r.left;
@@ -1401,18 +1999,44 @@ void AppWindow::HandleCanvasMouseMove(POINT pt) {
     if (m_isDrawing) {
         uint32_t col = m_drawRightButton ? m_tools.secondaryColor : m_tools.primaryColor;
         if (m_tools.activeTool == ToolType::Pencil) {
-            m_canvas.DrawPencilSegment(static_cast<int>(m_lastDrawX), static_cast<int>(m_lastDrawY), ix, iy, col, m_tools.pencilSize);
-            m_lastDrawX = static_cast<float>(ix);
-            m_lastDrawY = static_cast<float>(iy);
+            if (m_tools.pencilAntiAlias) {
+                float midX = (m_strokeCtrlX + cx) * 0.5f;
+                float midY = (m_strokeCtrlY + cy) * 0.5f;
+                m_canvas.DrawBrushCurve(m_strokeMidX, m_strokeMidY, m_strokeCtrlX, m_strokeCtrlY, midX, midY,
+                                        col, static_cast<float>(m_tools.pencilSize), 1.0f, 1.0f);
+                m_strokeMidX = midX; m_strokeMidY = midY;
+                m_strokeCtrlX = cx; m_strokeCtrlY = cy;
+                m_lastDrawX = cx; m_lastDrawY = cy;
+            } else {
+                float curX = static_cast<float>(ix) + 0.5f;
+                float curY = static_cast<float>(iy) + 0.5f;
+                float midX = (m_strokeCtrlX + curX) * 0.5f;
+                float midY = (m_strokeCtrlY + curY) * 0.5f;
+                m_canvas.DrawPencilCurve(m_strokeMidX, m_strokeMidY, m_strokeCtrlX, m_strokeCtrlY, midX, midY, col, m_tools.pencilSize);
+                m_strokeMidX = midX; m_strokeMidY = midY;
+                m_strokeCtrlX = curX; m_strokeCtrlY = curY;
+                m_lastDrawX = curX; m_lastDrawY = curY;
+            }
+            m_strokeMoved = true;
         } else if (m_tools.activeTool == ToolType::Brush) {
-            m_canvas.DrawBrushSegment(m_lastDrawX, m_lastDrawY, cx, cy, col, m_tools.brushSize, m_tools.brushHardness, m_tools.brushOpacity);
-            m_lastDrawX = cx;
-            m_lastDrawY = cy;
+            float midX = (m_strokeCtrlX + cx) * 0.5f;
+            float midY = (m_strokeCtrlY + cy) * 0.5f;
+            m_canvas.DrawBrushCurve(m_strokeMidX, m_strokeMidY, m_strokeCtrlX, m_strokeCtrlY, midX, midY,
+                                    col, m_tools.brushSize, m_tools.brushHardness, m_tools.brushOpacity);
+            m_strokeMidX = midX; m_strokeMidY = midY;
+            m_strokeCtrlX = cx; m_strokeCtrlY = cy;
+            m_lastDrawX = cx; m_lastDrawY = cy;
+            m_strokeMoved = true;
         } else if (m_tools.activeTool == ToolType::Eraser) {
             bool toTrans = (m_tools.eraserMode == EraserMode::Transparent);
-            m_canvas.DrawEraserSegment(m_lastDrawX, m_lastDrawY, cx, cy, m_tools.eraserSize, m_tools.eraserRound, toTrans, m_tools.secondaryColor);
-            m_lastDrawX = cx;
-            m_lastDrawY = cy;
+            float midX = (m_strokeCtrlX + cx) * 0.5f;
+            float midY = (m_strokeCtrlY + cy) * 0.5f;
+            m_canvas.DrawEraserCurve(m_strokeMidX, m_strokeMidY, m_strokeCtrlX, m_strokeCtrlY, midX, midY,
+                                     m_tools.eraserSize, m_tools.eraserRound, toTrans, m_tools.secondaryColor);
+            m_strokeMidX = midX; m_strokeMidY = midY;
+            m_strokeCtrlX = cx; m_strokeCtrlY = cy;
+            m_lastDrawX = cx; m_lastDrawY = cy;
+            m_strokeMoved = true;
         } else if (IsShapeTool(m_tools.activeTool) && m_tools.shapePreview.active) {
             float x1 = cx, y1 = cy;
             if (GetKeyState(VK_SHIFT) & 0x8000) {
@@ -1427,14 +2051,36 @@ void AppWindow::HandleCanvasMouseMove(POINT pt) {
 
 void AppWindow::HandleCanvasMouseUp(POINT /*pt*/) {
     if (m_canvasResizeHandle >= 0) {
-        uint32_t nw = std::clamp<uint32_t>(static_cast<uint32_t>(m_state.resizePreviewRect.right), 1, 8192);
-        uint32_t nh = std::clamp<uint32_t>(static_cast<uint32_t>(m_state.resizePreviewRect.bottom), 1, 8192);
+        RECT pr = m_state.resizePreviewRect;
+        int origW = static_cast<int>(m_canvas.GetWidth());
+        int origH = static_cast<int>(m_canvas.GetHeight());
+        uint32_t nw = std::clamp<uint32_t>(static_cast<uint32_t>(std::max(1L, pr.right - pr.left)), 1, 8192);
+        uint32_t nh = std::clamp<uint32_t>(static_cast<uint32_t>(std::max(1L, pr.bottom - pr.top)), 1, 8192);
+        int offX = -static_cast<int>(pr.left);
+        int offY = -static_cast<int>(pr.top);
         m_canvasResizeHandle = -1;
         m_state.resizingCanvas = false;
         ReleaseCapture();
-        if (nw != m_canvas.GetWidth() || nh != m_canvas.GetHeight()) {
-            PushFullAndTransform([&]() { m_canvas.ResizeCanvas(nw, nh, 0x00000000u); });
+        if (nw != static_cast<uint32_t>(origW) || nh != static_cast<uint32_t>(origH) || offX != 0 || offY != 0) {
+            bool hasTransCorner = (Pixel::A(m_canvas.GetPixel(0, 0)) < 255) ||
+                                  (Pixel::A(m_canvas.GetPixel(origW - 1, 0)) < 255) ||
+                                  (Pixel::A(m_canvas.GetPixel(0, origH - 1)) < 255) ||
+                                  (Pixel::A(m_canvas.GetPixel(origW - 1, origH - 1)) < 255);
+            uint32_t fillCol = hasTransCorner ? 0x00000000u : m_tools.secondaryColor;
+            PushFullAndTransform([&]() { m_canvas.ResizeCanvasAnchored(nw, nh, offX, offY, fillCol); });
+            // Keep existing pixels visually anchored in viewport
+            m_state.panX += (static_cast<float>(pr.left + pr.right - origW) * 0.5f) * m_state.zoom;
+            m_state.panY += (static_cast<float>(pr.top + pr.bottom - origH) * 0.5f) * m_state.zoom;
+            ClampPan();
         }
+        Invalidate();
+        return;
+    }
+
+    if (m_textDraggingMove || m_textDraggingResize) {
+        m_textDraggingMove = false;
+        m_textDraggingResize = false;
+        ReleaseCapture();
         Invalidate();
         return;
     }
@@ -1448,6 +2094,7 @@ void AppWindow::HandleCanvasMouseUp(POINT /*pt*/) {
                           static_cast<uint32_t>(m_selOrigRect.bottom - m_selOrigRect.top), sel.pixels);
             tmp.ResizeImage(static_cast<uint32_t>(sel.w), static_cast<uint32_t>(sel.h), true);
             sel.pixels = std::move(tmp.GetPixelsMutable());
+            sel.BumpRevision();
         }
         m_selResizeHandle = -1;
         ReleaseCapture();
@@ -1483,6 +2130,33 @@ void AppWindow::HandleCanvasMouseUp(POINT /*pt*/) {
             }
             m_tools.shapePreview.active = false;
         } else if (m_canvas.IsStrokeActive()) {
+            // Flush final curve tail from midpoint to exact release point
+            if (m_strokeMoved) {
+                uint32_t col = m_drawRightButton ? m_tools.secondaryColor : m_tools.primaryColor;
+                if (m_tools.activeTool == ToolType::Pencil) {
+                    if (m_tools.pencilAntiAlias) {
+                        m_canvas.DrawBrushSegment(m_strokeMidX, m_strokeMidY, m_strokeCtrlX, m_strokeCtrlY,
+                                                  col, static_cast<float>(m_tools.pencilSize), 1.0f, 1.0f);
+                    } else {
+                        m_canvas.DrawPencilSegment(static_cast<int>(std::floor(m_strokeMidX)),
+                                                   static_cast<int>(std::floor(m_strokeMidY)),
+                                                   static_cast<int>(std::floor(m_strokeCtrlX)),
+                                                   static_cast<int>(std::floor(m_strokeCtrlY)),
+                                                   col, m_tools.pencilSize);
+                    }
+                } else if (m_tools.activeTool == ToolType::Brush) {
+                    m_canvas.DrawBrushSegment(m_strokeMidX, m_strokeMidY, m_strokeCtrlX, m_strokeCtrlY,
+                                              col, m_tools.brushSize, m_tools.brushHardness, m_tools.brushOpacity);
+                } else if (m_tools.activeTool == ToolType::Eraser) {
+                    bool toTrans = (m_tools.eraserMode == EraserMode::Transparent);
+                    m_canvas.DrawEraserSegment(m_strokeMidX, m_strokeMidY, m_strokeCtrlX, m_strokeCtrlY,
+                                               m_tools.eraserSize, m_tools.eraserRound, toTrans, m_tools.secondaryColor);
+                }
+                m_strokeMoved = false;
+            }
+            m_tools.hasLastStrokeEnd = true;
+            m_tools.lastStrokeEndX = m_lastDrawX;
+            m_tools.lastStrokeEndY = m_lastDrawY;
             RECT dr = {};
             std::vector<uint32_t> before, after;
             if (m_canvas.EndStroke(dr, before, after)) {
@@ -1520,6 +2194,7 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_SIZE:
             if (wParam != SIZE_MINIMIZED) {
                 m_renderer.Resize(LOWORD(lParam), HIWORD(lParam));
+                ClampPan();
                 Invalidate();
             }
             return 0;
@@ -1539,9 +2214,31 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
 
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT && HandleSetCursor()) {
+                return TRUE;
+            }
+            break;
+
+        case WM_MOUSELEAVE:
+            m_trackingMouseLeave = false;
+            m_state.mouseInViewport = false;
+            m_state.mousePt = { -1000, -1000 };
+            m_state.cursorCanvasX = -1;
+            m_state.cursorCanvasY = -1;
+            Invalidate();
+            return 0;
+
         case WM_TIMER:
             if (wParam == kTimerCaret) {
-                if (m_tools.textEditor.active || m_state.colorPicker.editingHex) {
+                bool needBlink = m_tools.textEditor.active ||
+                                 (m_state.activeModal == ActiveModal::ColorPicker && m_state.colorPicker.editingHex) ||
+                                 (m_state.activeModal == ActiveModal::NewCanvas && m_state.newModal.activeField != 0) ||
+                                 (m_state.activeModal == ActiveModal::Resize && m_state.resizeModal.activeField != 0);
+                if (needBlink) {
                     m_state.caretVisible = !m_state.caretVisible;
                     Invalidate();
                 }
@@ -1559,18 +2256,25 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_MOUSEMOVE: {
+            if (!m_trackingMouseLeave) {
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, m_hWnd, 0 };
+                TrackMouseEvent(&tme);
+                m_trackingMouseLeave = true;
+            }
             POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             m_state.mousePt = pt;
             D2D1_RECT_F vp = m_renderer.GetViewportRect();
-            m_state.mouseInViewport = (pt.y >= vp.top && pt.y < vp.bottom);
+            m_state.mouseInViewport = (pt.x >= vp.left && pt.x < vp.right && pt.y >= vp.top && pt.y < vp.bottom);
 
             if (m_state.colorPicker.draggingPart > 0) { UpdateColorPickerFromPoint(pt, m_state.colorPicker.draggingPart); return 0; }
             if (m_state.exportModal.draggingQuality)  { UpdateExportQualitySlider(pt); return 0; }
+            if (m_draggingScrollAxis > 0)             { UpdateScrollFromPoint(pt, m_draggingScrollAxis); return 0; }
             if (m_draggingSliderIdx == 10)            { UpdateStatusZoomSlider(pt); return 0; }
             if (m_draggingSliderIdx >= 0)             { UpdateContextSlider(pt, m_draggingSliderIdx); return 0; }
             if (m_isPanning) {
                 m_state.panX += static_cast<float>(pt.x - m_lastPanPt.x);
                 m_state.panY += static_cast<float>(pt.y - m_lastPanPt.y);
+                ClampPan();
                 m_lastPanPt = pt;
                 Invalidate();
                 return 0;
@@ -1580,6 +2284,15 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_LBUTTONDBLCLK: {
+            POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            if (m_state.activeModal == ActiveModal::None) {
+                UiHitBox hit = m_renderer.HitTest(pt);
+                if (hit.id == UiHitId::ColorSlot1) { m_tools.editingColorSlot = 0; OpenColorPicker(); return 0; }
+                if (hit.id == UiHitId::ColorSlot2) { m_tools.editingColorSlot = 1; OpenColorPicker(); return 0; }
+            }
+            [[fallthrough]];
+        }
         case WM_LBUTTONDOWN:
         case WM_RBUTTONDOWN: {
             POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
@@ -1622,8 +2335,52 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 SetCapture(m_hWnd);
                 return 0;
             }
+            if (hit.id == UiHitId::ScrollH && !right) {
+                const auto& sb = m_renderer.GetScrollH();
+                if (sb.visible) {
+                    m_draggingScrollAxis = 1;
+                    bool inThumb = (pt.x >= sb.thumb.left && pt.x <= sb.thumb.right);
+                    m_scrollDragThumbOffset = inThumb ? (pt.x - sb.thumb.left) : ((sb.thumb.right - sb.thumb.left) * 0.5f);
+                    SetCapture(m_hWnd);
+                    if (!inThumb) UpdateScrollFromPoint(pt, 1);
+                }
+                return 0;
+            }
+            if (hit.id == UiHitId::ScrollV && !right) {
+                const auto& sb = m_renderer.GetScrollV();
+                if (sb.visible) {
+                    m_draggingScrollAxis = 2;
+                    bool inThumb = (pt.y >= sb.thumb.top && pt.y <= sb.thumb.bottom);
+                    m_scrollDragThumbOffset = inThumb ? (pt.y - sb.thumb.top) : ((sb.thumb.bottom - sb.thumb.top) * 0.5f);
+                    SetCapture(m_hWnd);
+                    if (!inThumb) UpdateScrollFromPoint(pt, 2);
+                }
+                return 0;
+            }
+            if (hit.id == UiHitId::TextBoxMove && !right && m_tools.textEditor.active) {
+                float cx = 0, cy = 0;
+                m_renderer.ScreenToCanvas(pt, m_canvas, m_state.zoom, m_state.panX, m_state.panY, cx, cy);
+                m_textDraggingMove = true;
+                m_textDragStartX = static_cast<int>(std::floor(cx));
+                m_textDragStartY = static_cast<int>(std::floor(cy));
+                m_textOrigX = m_tools.textEditor.x;
+                m_textOrigY = m_tools.textEditor.y;
+                SetCapture(m_hWnd);
+                return 0;
+            }
+            if (hit.id == UiHitId::TextBoxResize && !right && m_tools.textEditor.active) {
+                float cx = 0, cy = 0;
+                m_renderer.ScreenToCanvas(pt, m_canvas, m_state.zoom, m_state.panX, m_state.panY, cx, cy);
+                m_textDraggingResize = true;
+                m_textDragStartX = static_cast<int>(std::floor(cx));
+                m_textDragStartY = static_cast<int>(std::floor(cy));
+                m_textOrigW = m_tools.textEditor.w;
+                m_textOrigH = m_tools.textEditor.h;
+                SetCapture(m_hWnd);
+                return 0;
+            }
             if (hit.id == UiHitId::SelHandle && !right && m_tools.selection.active) {
-                LiftFloatingSelectionIfNeeded();
+                // Only scale pixels if already lifted; otherwise adjust marquee cleanly without tearing a hole
                 float cx = 0, cy = 0;
                 m_renderer.ScreenToCanvas(pt, m_canvas, m_state.zoom, m_state.panX, m_state.panY, cx, cy);
                 m_selResizeHandle = hit.itemIndex;
@@ -1639,7 +2396,7 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
 
             D2D1_RECT_F vp = m_renderer.GetViewportRect();
-            if (pt.y >= vp.top && pt.y < vp.bottom) {
+            if (pt.x >= vp.left && pt.x < vp.right && pt.y >= vp.top && pt.y < vp.bottom) {
                 HandleCanvasMouseDown(pt, right);
             }
             return 0;
@@ -1659,6 +2416,7 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             if (m_state.colorPicker.draggingPart > 0) { m_state.colorPicker.draggingPart = 0; ReleaseCapture(); return 0; }
             if (m_state.exportModal.draggingQuality)  { m_state.exportModal.draggingQuality = false; ReleaseCapture(); return 0; }
+            if (m_draggingScrollAxis > 0)             { m_draggingScrollAxis = 0; ReleaseCapture(); return 0; }
             if (m_draggingSliderIdx >= 0)             { m_draggingSliderIdx = -1; ReleaseCapture(); return 0; }
             if (m_isPanning)                          { m_isPanning = false; ReleaseCapture(); return 0; }
             HandleCanvasMouseUp(pt);
@@ -1669,15 +2427,45 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             ScreenToClient(m_hWnd, &pt);
+            if (m_state.activeModal != ActiveModal::None) {
+                if (m_state.activeModal == ActiveModal::Resize) {
+                    UiHitBox hit = m_renderer.HitTest(pt);
+                    int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
+                    int dir = (delta > 0) ? step : -step;
+                    if (hit.id == UiHitId::ResizeWBox || hit.id == UiHitId::ResizeWUp || hit.id == UiHitId::ResizeWDown) {
+                        StepResizeField(m_state.resizeModal, 1, dir);
+                        Invalidate();
+                    } else if (hit.id == UiHitId::ResizeHBox || hit.id == UiHitId::ResizeHUp || hit.id == UiHitId::ResizeHDown) {
+                        StepResizeField(m_state.resizeModal, 2, dir);
+                        Invalidate();
+                    }
+                }
+                return 0;
+            }
             if (GetKeyState(VK_CONTROL) & 0x8000) {
-                SetZoomCentered(delta > 0 ? m_state.zoom * 1.18f : m_state.zoom / 1.18f, pt);
+                float factor = std::pow(1.18f, static_cast<float>(delta) / WHEEL_DELTA);
+                SetZoomCentered(m_state.zoom * factor, pt);
             } else if (GetKeyState(VK_SHIFT) & 0x8000) {
-                m_state.panX += (delta > 0) ? 48.0f : -48.0f;
+                float step = (static_cast<float>(delta) / WHEEL_DELTA) * 64.0f * m_renderer.GetDpiScale();
+                m_state.panX += step;
+                ClampPan();
                 Invalidate();
             } else {
-                m_state.panY += (delta > 0) ? 48.0f : -48.0f;
+                float step = (static_cast<float>(delta) / WHEEL_DELTA) * 64.0f * m_renderer.GetDpiScale();
+                m_state.panY += step;
+                ClampPan();
                 Invalidate();
             }
+            return 0;
+        }
+
+        case WM_MOUSEHWHEEL: {
+            if (m_state.activeModal != ActiveModal::None) return 0;
+            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            float step = (static_cast<float>(delta) / WHEEL_DELTA) * 64.0f * m_renderer.GetDpiScale();
+            m_state.panX -= step;
+            ClampPan();
+            Invalidate();
             return 0;
         }
 
@@ -1692,12 +2480,13 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (ch == L'\b') {
                     if (ed.caretPos > 0) { ed.text.erase(ed.caretPos - 1, 1); --ed.caretPos; }
                 } else if (ch == L'\r') {
-                    if (GetKeyState(VK_CONTROL) & 0x8000) CommitTextEditor();
-                    else { ed.text.insert(ed.caretPos, L"\n"); ++ed.caretPos; }
+                    if (GetKeyState(VK_CONTROL) & 0x8000) { CommitTextEditor(); return 0; }
+                    ed.text.insert(ed.caretPos, L"\n"); ++ed.caretPos;
                 } else if (ch >= 32) {
                     ed.text.insert(ed.caretPos, 1, ch);
                     ++ed.caretPos;
                 }
+                AutoGrowTextEditor();
                 Invalidate();
                 return 0;
             }
@@ -1705,8 +2494,9 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_KEYDOWN: {
-            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            bool alt   = (GetKeyState(VK_MENU) & 0x8000) != 0;
 
             if (m_state.activeModal != ActiveModal::None) {
                 HandleModalKeyDown(wParam);
@@ -1720,7 +2510,7 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == VK_F1) { OpenHelpModal(); return 0; }
             if (wParam == VK_ESCAPE) {
                 if (m_tools.textEditor.active) m_tools.textEditor.Reset();
-                else if (m_tools.selection.active) CommitFloatingSelection();
+                else if (m_tools.selection.active) CancelFloatingSelection();
                 Invalidate();
                 return 0;
             }
@@ -1729,8 +2519,51 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 auto& ed = m_tools.textEditor;
                 if (wParam == VK_LEFT && ed.caretPos > 0) { --ed.caretPos; Invalidate(); return 0; }
                 if (wParam == VK_RIGHT && ed.caretPos < ed.text.size()) { ++ed.caretPos; Invalidate(); return 0; }
-                if (wParam == VK_DELETE && ed.caretPos < ed.text.size()) { ed.text.erase(ed.caretPos, 1); Invalidate(); return 0; }
-                if (ctrl && wParam == 'V') { PasteFromClipboard(); return 0; }
+                if (wParam == VK_HOME) {
+                    size_t nl = ed.text.rfind(L'\n', ed.caretPos > 0 ? ed.caretPos - 1 : 0);
+                    ed.caretPos = (ed.caretPos == 0 || nl == std::wstring::npos) ? 0 : (nl + 1);
+                    Invalidate(); return 0;
+                }
+                if (wParam == VK_END) {
+                    size_t nl = ed.text.find(L'\n', ed.caretPos);
+                    ed.caretPos = (nl == std::wstring::npos) ? ed.text.size() : nl;
+                    Invalidate(); return 0;
+                }
+                if (wParam == VK_UP) {
+                    size_t curLineStart = (ed.caretPos == 0) ? 0 : ed.text.rfind(L'\n', ed.caretPos - 1);
+                    if (curLineStart != std::wstring::npos && curLineStart > 0) {
+                        size_t col = ed.caretPos - (curLineStart + 1);
+                        size_t prevStart = ed.text.rfind(L'\n', curLineStart - 1);
+                        prevStart = (prevStart == std::wstring::npos) ? 0 : (prevStart + 1);
+                        ed.caretPos = std::min(curLineStart, prevStart + col);
+                        Invalidate();
+                    }
+                    return 0;
+                }
+                if (wParam == VK_DOWN) {
+                    size_t curLineStart = (ed.caretPos == 0) ? 0 : ed.text.rfind(L'\n', ed.caretPos - 1);
+                    curLineStart = (curLineStart == std::wstring::npos) ? 0 : (curLineStart + 1);
+                    size_t col = ed.caretPos - curLineStart;
+                    size_t nextNl = ed.text.find(L'\n', ed.caretPos);
+                    if (nextNl != std::wstring::npos) {
+                        size_t nextStart = nextNl + 1;
+                        size_t nextEnd = ed.text.find(L'\n', nextStart);
+                        if (nextEnd == std::wstring::npos) nextEnd = ed.text.size();
+                        ed.caretPos = std::min(nextEnd, nextStart + col);
+                        Invalidate();
+                    }
+                    return 0;
+                }
+                if (wParam == VK_DELETE && ed.caretPos < ed.text.size()) {
+                    ed.text.erase(ed.caretPos, 1);
+                    AutoGrowTextEditor();
+                    Invalidate();
+                    return 0;
+                }
+                if (ctrl && wParam == 'C') { ImageIO::CopyTextToClipboard(m_hWnd, ed.text); return 0; }
+                if (ctrl && wParam == 'X') { ImageIO::CopyTextToClipboard(m_hWnd, ed.text); ed.text.clear(); ed.caretPos = 0; Invalidate(); return 0; }
+                if (ctrl && wParam == 'V') { PasteFromClipboard(); AutoGrowTextEditor(); return 0; }
+                if (ctrl && wParam == 'A') { ed.caretPos = ed.text.size(); Invalidate(); return 0; }
                 return 0;
             }
 
@@ -1740,12 +2573,12 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     case 'O': OpenFileDialog(); return 0;
                     case 'S': SaveDocument(shift); return 0;
                     case 'P': OpenPrintModal(); return 0;
-                    case 'R': OpenRecentModal(); return 0;
-                    case 'Z': DoUndo(); return 0;
+                    case 'R': if (shift) ToggleRulers(); else OpenRecentModal(); return 0;
+                    case 'Z': if (shift) DoRedo(); else DoUndo(); return 0;
                     case 'Y': DoRedo(); return 0;
                     case 'C': CopySelectionOrCanvas(false); return 0;
                     case 'X': CopySelectionOrCanvas(true); return 0;
-                    case 'V': PasteFromClipboard(); return 0;
+                    case 'V': if (shift) NewFromClipboard(); else PasteFromClipboard(); return 0;
                     case 'A': SelectAll(); return 0;
                     case 'E': OpenResizeModal(); return 0;
                     case 'G': HandleMenuCommand(IDM_VIEW_GRID); return 0;
@@ -1755,9 +2588,53 @@ LRESULT AppWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     case '1': HandleMenuCommand(IDM_VIEW_ZOOM100); return 0;
                     default: break;
                 }
-            } else if (wParam == VK_DELETE && m_tools.selection.active) {
-                DeleteSelection();
                 return 0;
+            }
+
+            // Selection keyboard controls (Enter commits, Delete clears, Arrows nudge 1px / 10px)
+            if (m_tools.selection.active && !alt) {
+                int step = shift ? 10 : 1;
+                if (wParam == VK_RETURN) { CommitFloatingSelection(); return 0; }
+                if (wParam == VK_DELETE) { DeleteSelection(); return 0; }
+                if (wParam == VK_LEFT)   { NudgeSelection(-step, 0); return 0; }
+                if (wParam == VK_RIGHT)  { NudgeSelection( step, 0); return 0; }
+                if (wParam == VK_UP)     { NudgeSelection(0, -step); return 0; }
+                if (wParam == VK_DOWN)   { NudgeSelection(0,  step); return 0; }
+            }
+
+            // Single-key power-user shortcuts & [ / ] live tool sizing
+            if (!alt) {
+                int sizeStep = shift ? 5 : 1;
+                if (m_tools.activeTool == ToolType::Brush || m_tools.activeTool == ToolType::Eraser) {
+                    sizeStep = shift ? 8 : 2;
+                }
+                switch (wParam) {
+                    case VK_OEM_4: AdjustActiveToolSize(-sizeStep); return 0; // '['
+                    case VK_OEM_6: AdjustActiveToolSize( sizeStep); return 0; // ']'
+                    case 'P': SelectTool(ToolType::Pencil); return 0;
+                    case 'B': SelectTool(ToolType::Brush); return 0;
+                    case 'E': SelectTool(ToolType::Eraser); return 0;
+                    case 'G': SelectTool(ToolType::Fill); return 0;
+                    case 'I': SelectTool(ToolType::Eyedropper); return 0;
+                    case 'S': case 'M': SelectTool(ToolType::Select); return 0;
+                    case 'T': SelectTool(ToolType::Text); return 0;
+                    case 'L': SelectTool(ToolType::Line); return 0;
+                    case 'U': SelectTool(ToolType::Rect); return 0;
+                    case 'R': SelectTool(ToolType::RoundedRect); return 0;
+                    case 'O': SelectTool(ToolType::Ellipse); return 0;
+                    case 'Y': SelectTool(ToolType::Triangle); return 0;
+                    case 'A': SelectTool(ToolType::Arrow); return 0;
+                    case 'Z': SelectTool(ToolType::Zoom); return 0;
+                    case 'X':
+                        std::swap(m_tools.primaryColor, m_tools.secondaryColor);
+                        if (m_tools.selection.active && m_tools.selection.useTransparentKey) {
+                            m_tools.selection.keyColor = m_tools.secondaryColor;
+                            m_tools.selection.BumpRevision();
+                        }
+                        Invalidate();
+                        return 0;
+                    default: break;
+                }
             }
             return 0;
         }

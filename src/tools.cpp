@@ -82,6 +82,16 @@ namespace ColorConv {
     }
 }
 
+void ToolState::AddRecentColor(uint32_t bgra) {
+    const auto& def = GetDefaultPalette();
+    for (uint32_t c : def) {
+        if (c == bgra) return;
+    }
+    recentColors.erase(std::remove(recentColors.begin(), recentColors.end(), bgra), recentColors.end());
+    recentColors.insert(recentColors.begin(), bgra);
+    if (recentColors.size() > 6) recentColors.resize(6);
+}
+
 const std::array<uint32_t, 20>& ToolState::GetDefaultPalette() {
     static const std::array<uint32_t, 20> kPalette = {
         Pixel::MakeBgra(0,   0,   0,   255), // Black

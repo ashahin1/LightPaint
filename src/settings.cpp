@@ -100,6 +100,12 @@ void AppSettings::Load() {
             defaultTransparentBg = (val == "1" || val == "true");
         } else if (key == "show_grid") {
             showGrid = (val == "1" || val == "true");
+        } else if (key == "show_rulers") {
+            showRulers = (val == "1" || val == "true");
+        } else if (key == "pencil_aa") {
+            pencilAntiAlias = (val == "1" || val == "true");
+        } else if (key == "eyedropper_auto_return") {
+            eyedropperAutoReturn = (val == "1" || val == "true");
         } else if (key == "win_x") {
             windowX = atoi(val.c_str());
         } else if (key == "win_y") {
@@ -133,6 +139,9 @@ void AppSettings::Save() const {
     out += "default_height=" + std::to_string(defaultCanvasHeight) + "\r\n";
     out += "default_transparent=" + std::string(defaultTransparentBg ? "1" : "0") + "\r\n";
     out += "show_grid=" + std::string(showGrid ? "1" : "0") + "\r\n";
+    out += "show_rulers=" + std::string(showRulers ? "1" : "0") + "\r\n";
+    out += "pencil_aa=" + std::string(pencilAntiAlias ? "1" : "0") + "\r\n";
+    out += "eyedropper_auto_return=" + std::string(eyedropperAutoReturn ? "1" : "0") + "\r\n";
     if (windowX != CW_USEDEFAULT) out += "win_x=" + std::to_string(windowX) + "\r\n";
     if (windowY != CW_USEDEFAULT) out += "win_y=" + std::to_string(windowY) + "\r\n";
     out += "win_w=" + std::to_string(windowW) + "\r\n";

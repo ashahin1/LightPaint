@@ -119,6 +119,11 @@ public:
                           float diameter, float hardness, float opacity);
     void DrawEraserSegment(float x0, float y0, float x1, float y1,
                            float diameter, bool round, bool eraseToTransparent, uint32_t bgColor);
+    void DrawPencilCurve(float ax, float ay, float cx, float cy, float bx, float by, uint32_t color, int sizePx);
+    void DrawBrushCurve(float ax, float ay, float cx, float cy, float bx, float by,
+                        uint32_t color, float diameter, float hardness, float opacity);
+    void DrawEraserCurve(float ax, float ay, float cx, float cy, float bx, float by,
+                         float diameter, bool round, bool eraseToTransparent, uint32_t bgColor);
     bool EndStroke(RECT& outDirtyRect, std::vector<uint32_t>& outBefore, std::vector<uint32_t>& outAfter);
     bool IsStrokeActive() const { return m_strokeActive; }
 
@@ -131,6 +136,7 @@ public:
 
     // Geometry / Image operations
     bool ResizeCanvas(uint32_t newW, uint32_t newH, uint32_t fillBgra);
+    bool ResizeCanvasAnchored(uint32_t newW, uint32_t newH, int offsetX, int offsetY, uint32_t fillBgra);
     bool ResizeImage(uint32_t newW, uint32_t newH, bool bicubic);
     bool Crop(const RECT& rc);
     void Rotate90CW();
@@ -139,6 +145,12 @@ public:
     void FlipHorizontal();
     void FlipVertical();
     void InvertColors();
+
+    // Standalone pixel-buffer transforms (used for floating selections)
+    static void FlipBufferHorizontal(std::vector<uint32_t>& buf, int w, int h);
+    static void FlipBufferVertical(std::vector<uint32_t>& buf, int w, int h);
+    static void RotateBuffer90CW(std::vector<uint32_t>& buf, int& w, int& h);
+    static void RotateBuffer90CCW(std::vector<uint32_t>& buf, int& w, int& h);
 
     // Utility: fill a premultiplied buffer for GPU upload
     void ExtractPremultipliedRect(const RECT& rc, std::vector<uint32_t>& out) const;
@@ -161,5 +173,6 @@ private:
     std::vector<uint8_t> m_strokeCoverage;
 
     void ExpandStrokeBounds(int left, int top, int right, int bottom);
+    void ResetStrokeScratch();
     RECT ClampRect(const RECT& rc) const;
 };

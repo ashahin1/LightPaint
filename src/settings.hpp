@@ -14,6 +14,9 @@ struct AppSettings {
     uint32_t defaultCanvasHeight = 720;
     bool defaultTransparentBg = false;
     bool showGrid = false;
+    bool showRulers = false;
+    bool pencilAntiAlias = false;
+    bool eyedropperAutoReturn = true;
     std::vector<std::wstring> recentFiles;
 
     int windowX = CW_USEDEFAULT;

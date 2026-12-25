@@ -154,6 +154,11 @@ bool ExecuteDirectPrint(HWND hWnd, const Canvas& canvas, const PrintSettings& se
         if (presets[pIdx].dmPaperCode != DMPAPER_USER) {
             dm->dmFields |= DM_PAPERSIZE;
             dm->dmPaperSize = presets[pIdx].dmPaperCode;
+        } else {
+            dm->dmFields |= DM_PAPERSIZE | DM_PAPERWIDTH | DM_PAPERLENGTH;
+            dm->dmPaperSize = DMPAPER_USER;
+            dm->dmPaperWidth  = static_cast<short>(presets[pIdx].widthMm * 10.0f + 0.5f);
+            dm->dmPaperLength = static_cast<short>(presets[pIdx].heightMm * 10.0f + 0.5f);
         }
         DocumentPropertiesW(hWnd, hPrinter, const_cast<LPWSTR>(printerName.c_str()), dm, dm, DM_IN_BUFFER | DM_OUT_BUFFER);
     }

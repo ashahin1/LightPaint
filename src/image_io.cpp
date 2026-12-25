@@ -615,7 +615,6 @@ bool RasterizeShape(ID2D1Factory* d2dFactory, Canvas& canvas, const ShapePreview
         }
         case ToolType::Arrow: {
             if (strokeBrush) {
-                rt->DrawLine(p0, p1, strokeBrush.Get(), sw);
                 float dx = p1.x - p0.x;
                 float dy = p1.y - p0.y;
                 float len = std::sqrt(dx * dx + dy * dy);
@@ -623,6 +622,10 @@ bool RasterizeShape(ID2D1Factory* d2dFactory, Canvas& canvas, const ShapePreview
                     float ux = dx / len, uy = dy / len;
                     float headLen = std::clamp(sw * 4.2f, 10.0f, 36.0f);
                     float headW = headLen * 0.58f;
+                    D2D1_POINT_2F shaftEnd = (len > headLen * 0.75f)
+                        ? D2D1::Point2F(p1.x - ux * (headLen * 0.72f), p1.y - uy * (headLen * 0.72f))
+                        : p1;
+                    rt->DrawLine(p0, shaftEnd, strokeBrush.Get(), sw);
                     D2D1_POINT_2F left  = D2D1::Point2F(p1.x - ux * headLen - uy * headW, p1.y - uy * headLen + ux * headW);
                     D2D1_POINT_2F right = D2D1::Point2F(p1.x - ux * headLen + uy * headW, p1.y - uy * headLen - ux * headW);
                     ComPtr<ID2D1PathGeometry> geo;
@@ -637,6 +640,8 @@ bool RasterizeShape(ID2D1Factory* d2dFactory, Canvas& canvas, const ShapePreview
                             rt->FillGeometry(geo.Get(), strokeBrush.Get());
                         }
                     }
+                } else {
+                    rt->DrawLine(p0, p1, strokeBrush.Get(), sw);
                 }
             }
             break;

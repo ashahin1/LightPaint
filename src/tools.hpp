@@ -61,13 +61,24 @@ struct FloatingSelection {
     std::vector<uint32_t> pixels; // straight BGRA8, size w * h
     bool useTransparentKey = false;
     uint32_t keyColor = 0xFFFFFFFFu;
+    uint64_t revision = 1;
+
+    // Single-step Undo & clean Esc cancel backup for canvas-lifted selections
+    bool liftedFromCanvas = false;
+    RECT liftOrigRect = { 0, 0, 0, 0 };
+    std::vector<uint32_t> liftOrigCanvasPixels;
 
     RECT GetRect() const { return RECT{ x, y, x + w, y + h }; }
+    void BumpRevision() { ++revision; }
     void Reset() {
         active = false;
         lifted = false;
         x = y = w = h = 0;
         pixels.clear();
+        liftedFromCanvas = false;
+        liftOrigRect = { 0, 0, 0, 0 };
+        liftOrigCanvasPixels.clear();
+        ++revision;
     }
 };
 
@@ -110,6 +121,7 @@ struct ShapePreview {
 struct ToolState {
     ToolType activeTool = ToolType::Brush;
     ToolType previousTool = ToolType::Brush; // for eyedropper auto-return
+    bool eyedropperAutoReturn = true;
 
     uint32_t primaryColor = Pixel::MakeBgra(15, 23, 42, 255);    // Color 1
     uint32_t secondaryColor = Pixel::MakeBgra(255, 255, 255, 255); // Color 2
@@ -117,6 +129,7 @@ struct ToolState {
 
     // Drawing settings
     int pencilSize = 2;          // 1..16
+    bool pencilAntiAlias = false;
     float brushSize = 10.0f;     // 1..160
     float brushOpacity = 1.0f;   // 0..1
     float brushHardness = 0.75f; // 0..1
@@ -129,11 +142,18 @@ struct ToolState {
     bool shapeAntiAlias = true;
     bool transparentSelection = false;
 
+    // Recent custom colors (up to 6) + Shift+Click straight-line anchor
+    std::vector<uint32_t> recentColors;
+    bool hasLastStrokeEnd = false;
+    float lastStrokeEndX = 0.0f;
+    float lastStrokeEndY = 0.0f;
+
     // Live interactive previews
     ShapePreview shapePreview;
     FloatingSelection selection;
     TextEditorState textEditor;
 
+    void AddRecentColor(uint32_t bgra);
     static const std::array<uint32_t, 20>& GetDefaultPalette();
     static const wchar_t* GetToolName(ToolType t);
     static const std::vector<std::wstring>& GetFontFamilies();

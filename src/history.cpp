@@ -30,6 +30,9 @@ void HistoryManager::PushPatch(const RECT& rect, std::vector<uint32_t>&& before,
     entry.rect = rect;
     entry.before = std::move(before);
     entry.after = std::move(after);
+    entry.beforeStateId = m_currentStateId;
+    entry.afterStateId = m_nextStateId++;
+    m_currentStateId = entry.afterStateId;
     m_totalBytes += entry.MemoryBytes();
     m_undoStack.push_back(std::move(entry));
     EnforceBudget();
@@ -49,6 +52,9 @@ void HistoryManager::PushFull(uint32_t beforeW, uint32_t beforeH, std::vector<ui
     entry.afterH = afterH;
     entry.before = std::move(before);
     entry.after = std::move(after);
+    entry.beforeStateId = m_currentStateId;
+    entry.afterStateId = m_nextStateId++;
+    m_currentStateId = entry.afterStateId;
     m_totalBytes += entry.MemoryBytes();
     m_undoStack.push_back(std::move(entry));
     EnforceBudget();
@@ -65,6 +71,7 @@ bool HistoryManager::Undo(Canvas& canvas) {
         canvas.SetPixels(entry.beforeW, entry.beforeH, entry.before);
     }
 
+    m_currentStateId = entry.beforeStateId;
     m_redoStack.push_back(std::move(entry));
     return true;
 }
@@ -80,6 +87,7 @@ bool HistoryManager::Redo(Canvas& canvas) {
         canvas.SetPixels(entry.afterW, entry.afterH, entry.after);
     }
 
+    m_currentStateId = entry.afterStateId;
     m_undoStack.push_back(std::move(entry));
     return true;
 }
@@ -88,4 +96,7 @@ void HistoryManager::Clear() {
     m_undoStack.clear();
     m_redoStack.clear();
     m_totalBytes = 0;
+    m_currentStateId = 0;
+    m_savedStateId = 0;
+    m_nextStateId = 1;
 }

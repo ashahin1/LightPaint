@@ -6,27 +6,27 @@ No AI bloat. No Microsoft account requirements. No third-party runtime DLLs.
 
 ---
 
-## Features (v1.0)
+## Features (v1.1)
 
-* **Modern Windows 10/11 UI:** Flat Direct2D 1.1 + DirectWrite interface with procedurally drawn vector icons, `PerMonitorV2` High-DPI scaling, and system-synced **Dark / Light / Auto** theme.
-* **Single Canvas with Full Alpha Transparency:** Straight-BGRA8 CPU pixel buffer synced incrementally to a GPU Direct2D bitmap over a checkerboard transparency backdrop.
+* **Modern Windows 10/11 UI:** Flat Direct2D 1.1 + DirectWrite interface with crisp `24×24` vector tool icons, hover tooltips, responsive ribbon layout, auto-hiding viewport scrollbars, optional pixel **Rulers**, dynamic Win32 cursors, `PerMonitorV2` High-DPI scaling, and flicker-free system-synced **Dark / Light / Auto** theme.
+* **Single Canvas with Full Alpha Transparency:** Straight-BGRA8 CPU pixel buffer synced incrementally to a GPU Direct2D bitmap over a cached checkerboard transparency backdrop, with live `#RRGGBBAA` pixel inspection in the status bar.
 * **Drawing & Editing Tools:**
-  * **Pencil** (pixel-exact Bresenham, 1–16 px)
-  * **Brush** (anti-aliased round brush with Size, Opacity, Hardness, and max-alpha stroke accumulation to prevent double-darkening)
+  * **Pencil** (pixel-exact Bresenham or optional **AA** toggle, 1–16 px) + `Shift+Click` straight lines
+  * **Brush** (anti-aliased round brush with Size, Opacity, Hardness, reusable zero-stutter stroke buffers, and max-alpha accumulation) + `Shift+Click` straight lines
   * **Eraser** (Round/Square, erase to transparent `alpha = 0` or Color 2)
   * **Fill (Bucket)** (alpha-aware scanline flood fill with tolerance)
-  * **Color Picker (Eyedropper)** (auto-returns to previous tool)
+  * **Color Picker (Eyedropper)** (samples RGBA into Color 1/2, records custom color in Recent Colors, auto-returns to previous tool)
   * **Shapes** (Line, Rectangle, Rounded Rectangle, Ellipse, Triangle, Arrow — live preview, `Shift` constrain, Outline/Fill/Both, AA toggle)
-  * **Text Tool** (interactive DirectWrite box with font family, size, Bold, Italic, Underline, alpha)
-  * **Rectangle Selection** (move floating selection, 8 resize handles, Crop, Delete to transparent, Transparent Selection toggle)
-  * **RGBA / Hex Color Picker** popover + 20-color palette + Color 1 / Color 2 swap
-* **Image Operations & Canvas Handles:** New Canvas (White/Transparent), Resize Image/Canvas (px or %, aspect lock, Bicubic/Nearest), 8 interactive canvas border resize handles, Rotate 90° CW/CCW/180°, Flip H/V, Invert Colors, Clear.
+  * **Text Tool** (movable/resizable DirectWrite box with auto-grow height, font family, size, Bold, Italic, Underline, alpha, `Home`/`End`/`Up`/`Down`/copy/cut/paste)
+  * **Rectangle Selection** (un-lifted marquee resize, floating move & scale, single-step Undo & clean `Esc` cancel, arrow-key 1 px / 10 px nudging, right-click context menu with Flip H/V & Rotate 90°, Crop, Delete to transparent, live `Transp. BG` toggle)
+  * **RGBA / Hex Color Picker** popover (double-click Color 1 or Color 2 swatch) + 20-color palette + 6 **Recent Custom Colors** + Color 1 / Color 2 swap
+* **Image Operations & All 8 Canvas Handles:** New Canvas (White/Transparent), **New from Clipboard** (`Ctrl+Shift+V`), Resize Image/Canvas (px or %, aspect lock, anti-aliased separable Bicubic downsampling or Nearest-Neighbor), all 8 anchored canvas border resize handles, Rotate 90° CW/CCW/180°, Flip H/V, Invert Colors, Clear.
 * **Undo / Redo:** Memory-capped (256 MB) dirty-rect patch + full-snapshot history manager.
 * **File I/O & Clipboard:**
   * **Open:** PNG, JPEG, BMP, GIF (first frame), TIFF, ICO, JPEG XR, and **WebP** (native OS WIC decoder).
   * **Save / Export:** Atomic writes for PNG (32-bit RGBA), JPEG (quality slider + matte), BMP, TIFF, GIF, and JPEG XR.
   * **Clipboard:** Reads/writes both `"PNG"` (preserving full alpha) and `CF_DIBV5` / `CF_DIB`.
-* **Print Preview & Spooling (`Ctrl+P`):** In-canvas WYSIWYG paper preview with printer/paper selection, orientation, Fit/Fill/1:1 scaling, margins, copies, and system dialog fallback.
+* **Print Preview & Spooling (`Ctrl+P`):** In-canvas WYSIWYG paper preview with printer/paper selection (including custom photo paper dimensions), orientation, Fit/Fill/1:1 scaling, margins, copies, and system dialog fallback.
 
 ---
 
@@ -35,20 +35,24 @@ No AI bloat. No Microsoft account requirements. No third-party runtime DLLs.
 | Shortcut | Action |
 | :--- | :--- |
 | `Ctrl+N` / `Ctrl+O` | New Canvas / Open Image (incl. WebP) |
+| `Ctrl+Shift+V` | New Canvas Directly from Clipboard |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As & Export Modal |
-| `Ctrl+P` | Print Preview & Spooling |
-| `Ctrl+R` | Recent Files |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
+| `Ctrl+P` / `Ctrl+R` | Print Preview / Recent Files |
+| `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | Undo / Redo |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste (with alpha) |
 | `Ctrl+A` / `Delete` | Select All / Clear Selection to Transparent |
+| `Arrows` / `Shift+Arrows` | Nudge Selection `1 px` / `10 px` |
 | `Ctrl+E` | Resize Image / Canvas |
-| `Ctrl+G` | Toggle Pixel Grid (auto-on at >= 800%) |
+| `Ctrl+G` / `Ctrl+Shift+R` | Toggle Pixel Grid / Toggle Rulers |
+| `P` `B` `E` `G` `I` `S` `T` | Pencil, Brush, Eraser, Fill, Picker, Select, Text |
+| `L` `U` `R` `O` `Y` `A` `Z` / `X` | Line, Rect, RoundRect, Ellipse, Triangle, Arrow, Zoom / Swap Color 1 & 2 |
+| `[` / `]` (`Shift` for larger step) | Decrease / Increase Active Tool Size |
+| `Shift+Click` (Pencil/Brush/Eraser) | Draw Straight Line from Last Stroke Point |
+| `Shift+Drag` (Shapes) | Constrain Square / Circle / 45° Line |
 | `Ctrl+Wheel` / `Ctrl++` / `Ctrl+-` | Cursor-centered Zoom (`10%–3200%`) |
 | `Ctrl+0` / `Ctrl+1` | Fit to Window / 100% Actual Size |
 | `Space+Drag` / Middle Drag | Pan Canvas |
-| `Shift` (Shapes) | Constrain Square / Circle / 45° Line |
-| `Left` / `Right` Click | Draw with Color 1 / Color 2 |
-| `Ctrl+Enter` / `Esc` | Commit Text / Cancel or Commit Selection |
+| `Ctrl+Enter` / `Enter` / `Esc` | Commit Text / Commit Selection / Cancel |
 | `F1` | Toggle Keyboard Shortcuts Overlay |
 
 ---

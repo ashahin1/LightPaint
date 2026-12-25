@@ -163,6 +163,154 @@ static void TestImageIOAndWebP() {
     }
 }
 
+static void TestStage2Upgrades() {
+    // 1. Anchored canvas resize (expand top-left shifts content; crop top-left slices cleanly)
+    Canvas c;
+    c.Create(4, 4, Pixel::MakeBgra(10, 20, 30, 255));
+    c.SetPixelRaw(0, 0, Pixel::MakeBgra(255, 0, 0, 255));
+    CHECK(c.ResizeCanvasAnchored(8, 8, 3, 2, 0x00000000u), "ResizeCanvasAnchored expand top-left");
+    CHECK(c.GetWidth() == 8 && c.GetHeight() == 8, "Anchored expanded dims 8x8");
+    CHECK(Pixel::A(c.GetPixel(0, 0)) == 0, "Anchored new top-left corner is transparent");
+    CHECK(c.GetPixel(3, 2) == Pixel::MakeBgra(255, 0, 0, 255), "Anchored pixel shifted to (3,2)");
+
+    CHECK(c.ResizeCanvasAnchored(4, 4, -3, -2, 0x00000000u), "ResizeCanvasAnchored crop top-left");
+    CHECK(c.GetPixel(0, 0) == Pixel::MakeBgra(255, 0, 0, 255), "Cropped pixel back at (0,0)");
+
+    // 2. Separable anti-aliased downscaling (4x shrink of 1px black/white checkerboard -> ~mid-gray, not aliased)
+    Canvas chk;
+    chk.Create(32, 32, 0xFF000000u);
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            uint8_t v = ((x + y) & 1) ? 255 : 0;
+            chk.SetPixelRaw(x, y, Pixel::MakeBgra(v, v, v, 255));
+        }
+    }
+    CHECK(chk.ResizeImage(8, 8, true), "Separable bicubic 4x downscale");
+    uint32_t mid = chk.GetPixel(4, 4);
+    CHECK(Pixel::R(mid) >= 110 && Pixel::R(mid) <= 145, "4x downscaled checkerboard averages to mid-gray (~128)");
+
+    // 3. Reusable stroke scratch buffers across consecutive strokes (no stale coverage bleed)
+    Canvas s;
+    s.Create(32, 32, 0x00000000u);
+    RECT dr = {};
+    std::vector<uint32_t> b1, a1, b2, a2;
+    s.BeginStroke(false);
+    s.DrawBrushSegment(10.0f, 10.0f, 10.0f, 10.0f, Pixel::MakeBgra(255, 0, 0, 255), 8.0f, 1.0f, 0.5f);
+    CHECK(s.EndStroke(dr, b1, a1), "First reusable stroke succeeds");
+    uint8_t alphaAfterFirst = Pixel::A(s.GetPixel(10, 10));
+    s.BeginStroke(false);
+    s.DrawBrushSegment(10.0f, 10.0f, 10.0f, 10.0f, Pixel::MakeBgra(255, 0, 0, 255), 8.0f, 1.0f, 0.5f);
+    CHECK(s.EndStroke(dr, b2, a2), "Second reusable stroke succeeds");
+    uint8_t alphaAfterSecond = Pixel::A(s.GetPixel(10, 10));
+    CHECK(alphaAfterSecond > alphaAfterFirst + 40, "Second stroke composites cleanly on top of first (~75% alpha)");
+
+    // 4. Selection buffer Flip & Rotate helpers
+    int bw = 2, bh = 3;
+    std::vector<uint32_t> buf = { 1, 2, 3, 4, 5, 6 };
+    Canvas::FlipBufferHorizontal(buf, bw, bh);
+    CHECK(buf[0] == 2 && buf[1] == 1 && buf[4] == 6 && buf[5] == 5, "FlipBufferHorizontal");
+    Canvas::FlipBufferVertical(buf, bw, bh);
+    CHECK(buf[0] == 6 && buf[1] == 5 && buf[4] == 2 && buf[5] == 1, "FlipBufferVertical");
+    Canvas::RotateBuffer90CW(buf, bw, bh);
+    CHECK(bw == 3 && bh == 2, "RotateBuffer90CW swapped dims");
+    Canvas::RotateBuffer90CCW(buf, bw, bh);
+    CHECK(bw == 2 && bh == 3 && buf[0] == 6 && buf[5] == 1, "RotateBuffer90CCW restored original");
+
+    // 5. Recent custom colors deduplication and 6-slot cap
+    ToolState ts;
+    ts.AddRecentColor(ToolState::GetDefaultPalette()[0]); // ignored (already in default palette)
+    CHECK(ts.recentColors.empty(), "Default palette color not duplicated in recentColors");
+    for (uint8_t i = 1; i <= 8; ++i) {
+        ts.AddRecentColor(Pixel::MakeBgra(i * 10, i * 15, i * 20, 255));
+    }
+    CHECK(ts.recentColors.size() == 6, "recentColors capped at 6");
+    CHECK(ts.recentColors[0] == Pixel::MakeBgra(80, 120, 160, 255), "Most recent custom color is first");
+
+    // 6. Smooth quadratic Bezier curve stroke bends toward control point
+    Canvas curve;
+    curve.Create(64, 64, 0x00000000u);
+    curve.BeginStroke(false);
+    // A=(4,50), C=(32,6), B=(60,50) -> curve midpoint at t=0.5 is (32, 28)
+    curve.DrawBrushCurve(4.0f, 50.0f, 32.0f, 6.0f, 60.0f, 50.0f, Pixel::MakeBgra(0, 0, 255, 255), 4.0f, 1.0f, 1.0f);
+    CHECK(curve.EndStroke(dr, b1, a1), "DrawBrushCurve EndStroke returns patch");
+    CHECK(Pixel::A(curve.GetPixel(32, 28)) > 200, "Brush curve passes through curved midpoint (32,28)");
+    CHECK(Pixel::A(curve.GetPixel(32, 50)) == 0, "Brush curve does NOT draw flat chord at (32,50)");
+
+    curve.Create(64, 64, 0x00000000u);
+    curve.BeginStroke(false);
+    curve.DrawPencilCurve(4.0f, 50.0f, 32.0f, 6.0f, 60.0f, 50.0f, Pixel::MakeBgra(255, 0, 0, 255), 2);
+    CHECK(curve.EndStroke(dr, b2, a2), "DrawPencilCurve EndStroke returns patch");
+    CHECK(Pixel::A(curve.GetPixel(32, 28)) == 255, "Pencil curve passes through curved midpoint (32,28)");
+    CHECK(Pixel::A(curve.GetPixel(32, 50)) == 0, "Pencil curve does NOT draw flat chord at (32,50)");
+}
+
+static void TestStage5Upgrades() {
+    RECT dr = {};
+    std::vector<uint32_t> b, a;
+
+    // 1. Brush Hardness = 100% centered 1 px AA check
+    Canvas aa;
+    aa.Create(32, 32, 0x00000000u);
+    aa.BeginStroke(false);
+    aa.DrawBrushSegment(4.0f, 4.0f, 28.0f, 20.0f, Pixel::MakeBgra(0, 0, 0, 255), 1.0f, 1.0f, 1.0f);
+    CHECK(aa.EndStroke(dr, b, a), "Hard 1px diagonal brush EndStroke returns patch");
+    int fullCount = 0;
+    int partialCount = 0;
+    for (uint32_t px : aa.GetPixels()) {
+        uint8_t al = Pixel::A(px);
+        if (al >= 200) ++fullCount;
+        else if (al > 0 && al < 200) ++partialCount;
+    }
+    CHECK(fullCount > 0, "Hard 1px diagonal brush has strong interior/core alpha pixels");
+    CHECK(partialCount > 0, "Hard 1px diagonal brush has smooth anti-aliased edge pixels");
+
+    // 2. Square eraser to Color 2 at 40 px (must NOT clamp to 16 px)
+    Canvas er;
+    er.Create(64, 64, Pixel::MakeBgra(0, 0, 0, 255));
+    uint32_t col2 = Pixel::MakeBgra(255, 200, 100, 255);
+    er.BeginStroke(false);
+    er.DrawEraserSegment(32.0f, 32.0f, 32.0f, 32.0f, 40.0f, false, false, col2);
+    CHECK(er.EndStroke(dr, b, a), "40px square Color 2 eraser EndStroke returns patch");
+    CHECK(er.GetPixel(32 - 18, 32) == col2, "40px square Color 2 eraser reaches -18px X");
+    CHECK(er.GetPixel(32 + 18, 32) == col2, "40px square Color 2 eraser reaches +18px X");
+    CHECK(er.GetPixel(32, 32 - 18) == col2, "40px square Color 2 eraser reaches -18px Y");
+    CHECK(er.GetPixel(32, 32 + 18) == col2, "40px square Color 2 eraser reaches +18px Y");
+    CHECK(er.GetPixel(32 - 22, 32) == Pixel::MakeBgra(0, 0, 0, 255), "40px square Color 2 eraser leaves -22px X untouched");
+
+    // 3. HistoryManager::IsAtSavedState() tracking
+    Canvas hc;
+    hc.Create(16, 16, 0xFFFFFFFFu);
+    HistoryManager hm;
+    CHECK(hm.IsAtSavedState(), "Fresh history starts at saved state");
+
+    hc.BeginStroke(false);
+    hc.DrawPencilSegment(1, 1, 5, 1, Pixel::MakeBgra(255, 0, 0, 255), 1);
+    hc.EndStroke(dr, b, a);
+    hm.PushPatch(dr, std::move(b), std::move(a));
+    CHECK(!hm.IsAtSavedState(), "After push patch, history is dirty");
+
+    CHECK(hm.Undo(hc), "Undo to initial state");
+    CHECK(hm.IsAtSavedState(), "After undo back to initial, history is clean");
+
+    CHECK(hm.Redo(hc), "Redo to patch state");
+    CHECK(!hm.IsAtSavedState(), "After redo past initial, history is dirty");
+
+    hm.MarkSaved();
+    CHECK(hm.IsAtSavedState(), "After MarkSaved, history is clean");
+
+    CHECK(hm.Undo(hc), "Undo past saved state");
+    CHECK(!hm.IsAtSavedState(), "Before saved state, history is dirty");
+
+    CHECK(hm.Redo(hc), "Redo back to saved state");
+    CHECK(hm.IsAtSavedState(), "Back at saved state, history is clean");
+
+    hc.BeginStroke(false);
+    hc.DrawPencilSegment(2, 2, 6, 2, Pixel::MakeBgra(0, 0, 255, 255), 1);
+    hc.EndStroke(dr, b, a);
+    hm.PushPatch(dr, std::move(b), std::move(a));
+    CHECK(!hm.IsAtSavedState(), "After pushing new patch from saved state, history is dirty");
+}
+
 int main() {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(hr)) {
@@ -174,6 +322,8 @@ int main() {
     TestCanvasDrawingAndEraser();
     TestHistoryAndTransforms();
     TestImageIOAndWebP();
+    TestStage2Upgrades();
+    TestStage5Upgrades();
 
     CoUninitialize();
 

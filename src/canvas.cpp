@@ -2,14 +2,21 @@
 
 Canvas::Canvas() = default;
 
+void Canvas::ResetStrokeScratch() {
+    m_strokeActive = false;
+    m_strokeBounds = { 0, 0, 0, 0 };
+    m_strokeSnapshot.clear();
+    m_strokeCoverage.clear();
+}
+
 bool Canvas::Create(uint32_t width, uint32_t height, uint32_t fillBgra) {
     if (width == 0 || height == 0 || width > 16384 || height > 16384) return false;
+    bool dimsChanged = (width != m_width || height != m_height);
     m_width = width;
     m_height = height;
     m_pixels.assign(static_cast<size_t>(width) * height, fillBgra);
-    m_strokeActive = false;
-    m_strokeSnapshot.clear();
-    m_strokeCoverage.clear();
+    if (dimsChanged) ResetStrokeScratch();
+    else m_strokeActive = false;
     m_needsFullUpload = true;
     MarkAllDirty();
     return true;
@@ -17,12 +24,12 @@ bool Canvas::Create(uint32_t width, uint32_t height, uint32_t fillBgra) {
 
 bool Canvas::SetPixels(uint32_t width, uint32_t height, const std::vector<uint32_t>& straightBgra) {
     if (width == 0 || height == 0 || straightBgra.size() != static_cast<size_t>(width) * height) return false;
+    bool dimsChanged = (width != m_width || height != m_height);
     m_width = width;
     m_height = height;
     m_pixels = straightBgra;
-    m_strokeActive = false;
-    m_strokeSnapshot.clear();
-    m_strokeCoverage.clear();
+    if (dimsChanged) ResetStrokeScratch();
+    else m_strokeActive = false;
     m_needsFullUpload = true;
     MarkAllDirty();
     return true;
@@ -167,8 +174,14 @@ void Canvas::BeginStroke(bool isEraserToTransparent) {
     m_strokeActive = true;
     m_strokeIsEraserTrans = isEraserToTransparent;
     m_strokeBounds = { 0, 0, 0, 0 };
-    m_strokeSnapshot = m_pixels;
-    m_strokeCoverage.assign(static_cast<size_t>(m_width) * m_height, 0);
+    const size_t total = static_cast<size_t>(m_width) * m_height;
+    if (m_strokeSnapshot.size() != total) {
+        m_strokeSnapshot.resize(total);
+    }
+    std::memcpy(m_strokeSnapshot.data(), m_pixels.data(), total * sizeof(uint32_t));
+    if (m_strokeCoverage.size() != total) {
+        m_strokeCoverage.assign(total, 0);
+    }
 }
 
 bool Canvas::EndStroke(RECT& outDirtyRect, std::vector<uint32_t>& outBefore, std::vector<uint32_t>& outAfter) {
@@ -179,8 +192,6 @@ bool Canvas::EndStroke(RECT& outDirtyRect, std::vector<uint32_t>& outBefore, std
     int w = b.right - b.left;
     int h = b.bottom - b.top;
     if (w <= 0 || h <= 0) {
-        m_strokeSnapshot.clear();
-        m_strokeCoverage.clear();
         return false;
     }
 
@@ -191,10 +202,10 @@ bool Canvas::EndStroke(RECT& outDirtyRect, std::vector<uint32_t>& outBefore, std
         size_t off = static_cast<size_t>(b.top + y) * m_width + b.left;
         std::memcpy(outBefore.data() + static_cast<size_t>(y) * w, m_strokeSnapshot.data() + off, static_cast<size_t>(w) * sizeof(uint32_t));
         std::memcpy(outAfter.data() + static_cast<size_t>(y) * w, m_pixels.data() + off, static_cast<size_t>(w) * sizeof(uint32_t));
+        // Clear only the dirty rect of coverage so the scratch buffer is cleanly reused next stroke
+        std::memset(m_strokeCoverage.data() + off, 0, static_cast<size_t>(w));
     }
 
-    m_strokeSnapshot.clear();
-    m_strokeCoverage.clear();
     return true;
 }
 
@@ -271,8 +282,11 @@ void Canvas::DrawBrushSegment(float x0, float y0, float x1, float y1, uint32_t c
     if (opacity <= 0.0f) return;
 
     float radius = diameter * 0.5f;
-    float aa = 1.0f;
-    float pad = radius + aa + 1.0f;
+    float outerR = radius + 0.5f;
+    float aaInnerR = std::max(0.0f, radius - 0.5f);
+    float innerR = std::min(radius * hardness, aaInnerR);
+    float feather = std::max(outerR - innerR, 1.0f);
+    float pad = outerR + 1.0f;
 
     int l = static_cast<int>(std::floor(std::min(x0, x1) - pad));
     int t = static_cast<int>(std::floor(std::min(y0, y1) - pad));
@@ -281,8 +295,6 @@ void Canvas::DrawBrushSegment(float x0, float y0, float x1, float y1, uint32_t c
     RECT c = ClampRect(RECT{ l, t, r, b });
     if (c.left >= c.right || c.top >= c.bottom) return;
 
-    float innerR = radius * hardness;
-    float feather = std::max(radius - innerR, aa);
     float srcBaseA = (Pixel::A(color) / 255.0f) * opacity;
 
     for (int y = c.top; y < c.bottom; ++y) {
@@ -291,12 +303,11 @@ void Canvas::DrawBrushSegment(float x0, float y0, float x1, float y1, uint32_t c
         for (int x = c.left; x < c.right; ++x) {
             float px = static_cast<float>(x) + 0.5f;
             float d = DistPointToSegment(px, py, x0, y0, x1, y1);
-            if (d > radius + aa * 0.5f) continue;
+            if (d >= outerR) continue;
 
             float cov = 1.0f;
             if (d > innerR) {
-                cov = 1.0f - (d - innerR) / feather;
-                cov = std::clamp(cov, 0.0f, 1.0f);
+                cov = std::clamp((outerR - d) / feather, 0.0f, 1.0f);
                 // Smoothstep for pleasing soft falloff
                 if (hardness < 0.99f) cov = cov * cov * (3.0f - 2.0f * cov);
             }
@@ -324,14 +335,8 @@ void Canvas::DrawBrushSegment(float x0, float y0, float x1, float y1, uint32_t c
 void Canvas::DrawEraserSegment(float x0, float y0, float x1, float y1,
                                float diameter, bool round, bool eraseToTransparent, uint32_t bgColor) {
     if (IsEmpty()) return;
-    if (!eraseToTransparent) {
-        if (round) {
-            DrawBrushSegment(x0, y0, x1, y1, Pixel::WithAlpha(bgColor, 255), diameter, 1.0f, 1.0f);
-        } else {
-            DrawPencilSegment(static_cast<int>(std::lround(x0)), static_cast<int>(std::lround(y0)),
-                              static_cast<int>(std::lround(x1)), static_cast<int>(std::lround(y1)),
-                              Pixel::WithAlpha(bgColor, 255), static_cast<int>(std::lround(diameter)));
-        }
+    if (!eraseToTransparent && round) {
+        DrawBrushSegment(x0, y0, x1, y1, Pixel::WithAlpha(bgColor, 255), diameter, 1.0f, 1.0f);
         return;
     }
 
@@ -369,7 +374,8 @@ void Canvas::DrawEraserSegment(float x0, float y0, float x1, float y1,
             }
         }
     } else {
-        int sizePx = std::max(1, static_cast<int>(std::lround(diameter)));
+        uint32_t fill = eraseToTransparent ? 0u : Pixel::WithAlpha(bgColor, 255);
+        int sizePx = std::clamp(static_cast<int>(std::lround(diameter)), 1, 160);
         int halfLo = (sizePx - 1) / 2;
         int halfHi = sizePx - 1 - halfLo;
         int ix0 = static_cast<int>(std::lround(x0));
@@ -384,7 +390,7 @@ void Canvas::DrawEraserSegment(float x0, float y0, float x1, float y1,
             for (int y = sq.top; y < sq.bottom; ++y) {
                 size_t rowOff = static_cast<size_t>(y) * m_width;
                 for (int x = sq.left; x < sq.right; ++x) {
-                    m_pixels[rowOff + x] = 0u;
+                    m_pixels[rowOff + x] = fill;
                     if (m_strokeActive) m_strokeCoverage[rowOff + x] = 255;
                 }
             }
@@ -397,6 +403,58 @@ void Canvas::DrawEraserSegment(float x0, float y0, float x1, float y1,
 
     if (m_strokeActive) ExpandStrokeBounds(c.left, c.top, c.right, c.bottom);
     MarkDirty(c.left, c.top, c.right, c.bottom);
+}
+
+static int ComputeCurveSteps(float ax, float ay, float cx, float cy, float bx, float by, float stepPx) {
+    float len1 = std::hypot(cx - ax, cy - ay);
+    float len2 = std::hypot(bx - cx, by - cy);
+    float total = len1 + len2;
+    return std::clamp(static_cast<int>(std::ceil(total / std::max(1.0f, stepPx))), 1, 64);
+}
+
+void Canvas::DrawPencilCurve(float ax, float ay, float cx, float cy, float bx, float by, uint32_t color, int sizePx) {
+    int steps = ComputeCurveSteps(ax, ay, cx, cy, bx, by, 2.0f);
+    float px = ax, py = ay;
+    for (int i = 1; i <= steps; ++i) {
+        float t = static_cast<float>(i) / static_cast<float>(steps);
+        float u = 1.0f - t;
+        float nx = u * u * ax + 2.0f * u * t * cx + t * t * bx;
+        float ny = u * u * ay + 2.0f * u * t * cy + t * t * by;
+        DrawPencilSegment(static_cast<int>(std::floor(px)), static_cast<int>(std::floor(py)),
+                          static_cast<int>(std::floor(nx)), static_cast<int>(std::floor(ny)), color, sizePx);
+        px = nx;
+        py = ny;
+    }
+}
+
+void Canvas::DrawBrushCurve(float ax, float ay, float cx, float cy, float bx, float by,
+                            uint32_t color, float diameter, float hardness, float opacity) {
+    int steps = ComputeCurveSteps(ax, ay, cx, cy, bx, by, std::clamp(diameter * 0.25f, 2.0f, 5.0f));
+    float px = ax, py = ay;
+    for (int i = 1; i <= steps; ++i) {
+        float t = static_cast<float>(i) / static_cast<float>(steps);
+        float u = 1.0f - t;
+        float nx = u * u * ax + 2.0f * u * t * cx + t * t * bx;
+        float ny = u * u * ay + 2.0f * u * t * cy + t * t * by;
+        DrawBrushSegment(px, py, nx, ny, color, diameter, hardness, opacity);
+        px = nx;
+        py = ny;
+    }
+}
+
+void Canvas::DrawEraserCurve(float ax, float ay, float cx, float cy, float bx, float by,
+                             float diameter, bool round, bool eraseToTransparent, uint32_t bgColor) {
+    int steps = ComputeCurveSteps(ax, ay, cx, cy, bx, by, std::clamp(diameter * 0.25f, 2.0f, 5.0f));
+    float px = ax, py = ay;
+    for (int i = 1; i <= steps; ++i) {
+        float t = static_cast<float>(i) / static_cast<float>(steps);
+        float u = 1.0f - t;
+        float nx = u * u * ax + 2.0f * u * t * cx + t * t * bx;
+        float ny = u * u * ay + 2.0f * u * t * cy + t * t * by;
+        DrawEraserSegment(px, py, nx, ny, diameter, round, eraseToTransparent, bgColor);
+        px = nx;
+        py = ny;
+    }
 }
 
 static bool ColorWithinTolerance(uint32_t a, uint32_t b, int maxDiffSq) {
@@ -523,21 +581,33 @@ void Canvas::CompositePremultipliedPatch(int dstX, int dstY, int srcW, int srcH,
 }
 
 bool Canvas::ResizeCanvas(uint32_t newW, uint32_t newH, uint32_t fillBgra) {
+    return ResizeCanvasAnchored(newW, newH, 0, 0, fillBgra);
+}
+
+bool Canvas::ResizeCanvasAnchored(uint32_t newW, uint32_t newH, int offsetX, int offsetY, uint32_t fillBgra) {
     if (newW == 0 || newH == 0 || newW > 16384 || newH > 16384) return false;
-    if (newW == m_width && newH == m_height) return true;
+    if (newW == m_width && newH == m_height && offsetX == 0 && offsetY == 0) return true;
 
     std::vector<uint32_t> next(static_cast<size_t>(newW) * newH, fillBgra);
-    uint32_t copyW = std::min(m_width, newW);
-    uint32_t copyH = std::min(m_height, newH);
-    for (uint32_t y = 0; y < copyH; ++y) {
-        std::memcpy(next.data() + static_cast<size_t>(y) * newW,
-                    m_pixels.data() + static_cast<size_t>(y) * m_width,
-                    static_cast<size_t>(copyW) * sizeof(uint32_t));
+    int dstX0 = std::max(0, offsetX);
+    int dstY0 = std::max(0, offsetY);
+    int srcX0 = std::max(0, -offsetX);
+    int srcY0 = std::max(0, -offsetY);
+    int copyW = std::min(static_cast<int>(m_width) - srcX0, static_cast<int>(newW) - dstX0);
+    int copyH = std::min(static_cast<int>(m_height) - srcY0, static_cast<int>(newH) - dstY0);
+
+    if (copyW > 0 && copyH > 0) {
+        for (int y = 0; y < copyH; ++y) {
+            std::memcpy(next.data() + static_cast<size_t>(dstY0 + y) * newW + dstX0,
+                        m_pixels.data() + static_cast<size_t>(srcY0 + y) * m_width + srcX0,
+                        static_cast<size_t>(copyW) * sizeof(uint32_t));
+        }
     }
 
     m_width = newW;
     m_height = newH;
     m_pixels = std::move(next);
+    ResetStrokeScratch();
     m_needsFullUpload = true;
     MarkAllDirty();
     return true;
@@ -570,46 +640,94 @@ bool Canvas::ResizeImage(uint32_t newW, uint32_t newH, bool bicubic) {
             }
         }
     } else {
-        float scaleX = static_cast<float>(sw) / static_cast<float>(newW);
-        float scaleY = static_cast<float>(sh) / static_cast<float>(newH);
-        for (uint32_t y = 0; y < newH; ++y) {
-            float fy = (static_cast<float>(y) + 0.5f) * scaleY - 0.5f;
-            int iy = static_cast<int>(std::floor(fy));
-            float wy[4];
-            for (int k = -1; k <= 2; ++k) wy[k + 1] = CubicWeight(fy - static_cast<float>(iy + k));
+        // 2-pass separable resampling with support scaled by downscale factor (anti-aliased downscaling,
+        // premultiplied alpha weighting to eliminate dark alpha fringes)
+        struct FPixel { float r, g, b, a; };
+        const float scaleX = static_cast<float>(sw) / static_cast<float>(newW);
+        const float scaleY = static_cast<float>(sh) / static_cast<float>(newH);
+        const float filterScaleX = std::max(1.0f, scaleX);
+        const float filterScaleY = std::max(1.0f, scaleY);
+        const float radiusX = 2.0f * filterScaleX;
+        const float radiusY = 2.0f * filterScaleY;
+        const float invFilterX = 1.0f / filterScaleX;
+        const float invFilterY = 1.0f / filterScaleY;
 
-            size_t dstRow = static_cast<size_t>(y) * newW;
-            for (uint32_t x = 0; x < newW; ++x) {
-                float fx = (static_cast<float>(x) + 0.5f) * scaleX - 0.5f;
-                int ix = static_cast<int>(std::floor(fx));
+        // Pass 1: Horizontal (sw x sh -> newW x sh)
+        std::vector<FPixel> temp(static_cast<size_t>(newW) * sh);
+        std::vector<float> weights;
+        for (uint32_t x = 0; x < newW; ++x) {
+            float center = (static_cast<float>(x) + 0.5f) * scaleX - 0.5f;
+            int left = std::max(0, static_cast<int>(std::floor(center - radiusX)));
+            int right = std::min(sw - 1, static_cast<int>(std::ceil(center + radiusX)));
+            int count = right - left + 1;
+            weights.resize(static_cast<size_t>(count));
+            float wsum = 0.0f;
+            for (int k = 0; k < count; ++k) {
+                float w = CubicWeight((center - static_cast<float>(left + k)) * invFilterX);
+                weights[k] = w;
+                wsum += w;
+            }
+            if (std::fabs(wsum) > 1e-6f) {
+                float invSum = 1.0f / wsum;
+                for (float& w : weights) w *= invSum;
+            }
 
-                float pr = 0.0f, pg = 0.0f, pb = 0.0f, pa = 0.0f, wsum = 0.0f;
-                for (int ky = -1; ky <= 2; ++ky) {
-                    int sy = std::clamp(iy + ky, 0, sh - 1);
-                    float wvy = wy[ky + 1];
-                    size_t srcRow = static_cast<size_t>(sy) * sw;
-                    for (int kx = -1; kx <= 2; ++kx) {
-                        int sx = std::clamp(ix + kx, 0, sw - 1);
-                        float w = wvy * CubicWeight(fx - static_cast<float>(ix + kx));
-                        uint32_t p = m_pixels[srcRow + sx];
-                        float a = Pixel::A(p) / 255.0f;
-                        pr += Pixel::R(p) * a * w;
-                        pg += Pixel::G(p) * a * w;
-                        pb += Pixel::B(p) * a * w;
-                        pa += a * w;
-                        wsum += w;
-                    }
+            for (int y = 0; y < sh; ++y) {
+                const uint32_t* srcRow = m_pixels.data() + static_cast<size_t>(y) * sw;
+                float pr = 0.0f, pg = 0.0f, pb = 0.0f, pa = 0.0f;
+                for (int k = 0; k < count; ++k) {
+                    float w = weights[k];
+                    if (w == 0.0f) continue;
+                    uint32_t p = srcRow[left + k];
+                    float a = Pixel::A(p) / 255.0f;
+                    pr += Pixel::R(p) * a * w;
+                    pg += Pixel::G(p) * a * w;
+                    pb += Pixel::B(p) * a * w;
+                    pa += a * w;
                 }
-                if (wsum > 1e-6f) { pr /= wsum; pg /= wsum; pb /= wsum; pa /= wsum; }
+                temp[static_cast<size_t>(y) * newW + x] = FPixel{ pr, pg, pb, pa };
+            }
+        }
+
+        // Pass 2: Vertical (newW x sh -> newW x newH)
+        for (uint32_t y = 0; y < newH; ++y) {
+            float center = (static_cast<float>(y) + 0.5f) * scaleY - 0.5f;
+            int top = std::max(0, static_cast<int>(std::floor(center - radiusY)));
+            int bot = std::min(sh - 1, static_cast<int>(std::ceil(center + radiusY)));
+            int count = bot - top + 1;
+            weights.resize(static_cast<size_t>(count));
+            float wsum = 0.0f;
+            for (int k = 0; k < count; ++k) {
+                float w = CubicWeight((center - static_cast<float>(top + k)) * invFilterY);
+                weights[k] = w;
+                wsum += w;
+            }
+            if (std::fabs(wsum) > 1e-6f) {
+                float invSum = 1.0f / wsum;
+                for (float& w : weights) w *= invSum;
+            }
+
+            uint32_t* dstRow = next.data() + static_cast<size_t>(y) * newW;
+            for (uint32_t x = 0; x < newW; ++x) {
+                float pr = 0.0f, pg = 0.0f, pb = 0.0f, pa = 0.0f;
+                for (int k = 0; k < count; ++k) {
+                    float w = weights[k];
+                    if (w == 0.0f) continue;
+                    const FPixel& fp = temp[static_cast<size_t>(top + k) * newW + x];
+                    pr += fp.r * w;
+                    pg += fp.g * w;
+                    pb += fp.b * w;
+                    pa += fp.a * w;
+                }
                 pa = std::clamp(pa, 0.0f, 1.0f);
                 uint8_t outA = static_cast<uint8_t>(pa * 255.0f + 0.5f);
                 if (outA == 0) {
-                    next[dstRow + x] = 0u;
+                    dstRow[x] = 0u;
                 } else {
                     uint8_t outR = static_cast<uint8_t>(std::clamp(pr / pa + 0.5f, 0.0f, 255.0f));
                     uint8_t outG = static_cast<uint8_t>(std::clamp(pg / pa + 0.5f, 0.0f, 255.0f));
                     uint8_t outB = static_cast<uint8_t>(std::clamp(pb / pa + 0.5f, 0.0f, 255.0f));
-                    next[dstRow + x] = Pixel::MakeBgra(outR, outG, outB, outA);
+                    dstRow[x] = Pixel::MakeBgra(outR, outG, outB, outA);
                 }
             }
         }
@@ -618,6 +736,7 @@ bool Canvas::ResizeImage(uint32_t newW, uint32_t newH, bool bicubic) {
     m_width = newW;
     m_height = newH;
     m_pixels = std::move(next);
+    ResetStrokeScratch();
     m_needsFullUpload = true;
     MarkAllDirty();
     return true;
@@ -645,6 +764,7 @@ void Canvas::Rotate90CW() {
     }
     std::swap(m_width, m_height);
     m_pixels = std::move(next);
+    ResetStrokeScratch();
     m_needsFullUpload = true;
     MarkAllDirty();
 }
@@ -661,6 +781,7 @@ void Canvas::Rotate90CCW() {
     }
     std::swap(m_width, m_height);
     m_pixels = std::move(next);
+    ResetStrokeScratch();
     m_needsFullUpload = true;
     MarkAllDirty();
 }
@@ -717,4 +838,49 @@ void Canvas::ExtractPremultipliedRect(const RECT& rc, std::vector<uint32_t>& out
             dstRow[x] = Pixel::ToPremultiplied(srcRow[x]);
         }
     }
+}
+
+void Canvas::FlipBufferHorizontal(std::vector<uint32_t>& buf, int w, int h) {
+    if (w <= 0 || h <= 0 || buf.size() != static_cast<size_t>(w) * h) return;
+    for (int y = 0; y < h; ++y) {
+        auto row = buf.begin() + static_cast<size_t>(y) * w;
+        std::reverse(row, row + w);
+    }
+}
+
+void Canvas::FlipBufferVertical(std::vector<uint32_t>& buf, int w, int h) {
+    if (w <= 0 || h <= 0 || buf.size() != static_cast<size_t>(w) * h) return;
+    for (int y = 0; y < h / 2; ++y) {
+        uint32_t* r0 = buf.data() + static_cast<size_t>(y) * w;
+        uint32_t* r1 = buf.data() + static_cast<size_t>(h - 1 - y) * w;
+        for (int x = 0; x < w; ++x) std::swap(r0[x], r1[x]);
+    }
+}
+
+void Canvas::RotateBuffer90CW(std::vector<uint32_t>& buf, int& w, int& h) {
+    if (w <= 0 || h <= 0 || buf.size() != static_cast<size_t>(w) * h) return;
+    std::vector<uint32_t> next(buf.size());
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            int nx = h - 1 - y;
+            int ny = x;
+            next[static_cast<size_t>(ny) * h + nx] = buf[static_cast<size_t>(y) * w + x];
+        }
+    }
+    std::swap(w, h);
+    buf = std::move(next);
+}
+
+void Canvas::RotateBuffer90CCW(std::vector<uint32_t>& buf, int& w, int& h) {
+    if (w <= 0 || h <= 0 || buf.size() != static_cast<size_t>(w) * h) return;
+    std::vector<uint32_t> next(buf.size());
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            int nx = y;
+            int ny = w - 1 - x;
+            next[static_cast<size_t>(ny) * h + nx] = buf[static_cast<size_t>(y) * w + x];
+        }
+    }
+    std::swap(w, h);
+    buf = std::move(next);
 }

@@ -40,6 +40,8 @@ enum class UiHitId : int {
     CtxToggle3,
     CtxBtn1,
     CtxBtn2,
+    CtxSelectAll,
+    CtxZoomPreset,
     CtxFontCycle,
     CtxSizeMinus,
     CtxSizePlus,
@@ -48,14 +50,28 @@ enum class UiHitId : int {
     ColorSlot2,
     ColorSwap,
     PaletteSwatch,
+    RecentColorSwatch,
     ColorEditBtn,
+    // Quick image actions in ribbon
+    QuickImgResize,
+    QuickImgCrop,
+    QuickImgRotCW,
+    QuickImgFlipH,
+    QuickImgFlipV,
     // Status bar
     StatusGrid,
+    StatusRulers,
     StatusZoomFit,
     StatusZoom100,
     StatusZoomOut,
     StatusZoomSlider,
     StatusZoomIn,
+    // Viewport scrollbars
+    ScrollH,
+    ScrollV,
+    // Text box manipulation
+    TextBoxMove,
+    TextBoxResize,
     // Canvas resize handles (itemIndex 0..7: TL,T,TR,R,BR,B,BL,L)
     CanvasHandle,
     // Selection resize handles (itemIndex 0..7)
@@ -66,7 +82,9 @@ enum class UiHitId : int {
     NewCard, NewClose, NewWBox, NewHBox, NewPreset, NewBgWhite, NewBgTrans, NewCreate,
     // Resize modal
     ResizeCard, ResizeClose, ResizeModeImage, ResizeModeCanvas, ResizeUnitPx, ResizeUnitPct,
-    ResizeWBox, ResizeHBox, ResizeLock, ResizeBicubic, ResizeNearest, ResizeApply,
+    ResizeWBox, ResizeWUp, ResizeWDown, ResizeHBox, ResizeHUp, ResizeHDown,
+    ResizeLock, ResizePreset, ResizeAnchor, ResizeBicubic, ResizeNearest,
+    ResizeFillTrans, ResizeFillWhite, ResizeFillColor2, ResizeReset, ResizeApply,
     // Export modal
     ExpCard, ExpClose, ExpFmtDrop, ExpFmtItem, ExpQualSlider, ExpQualMinus, ExpQualPlus,
     ExpMatteKeep, ExpMatteWhite, ExpMatteBlack, ExpSave,
@@ -122,7 +140,10 @@ struct ResizeModalState {
     uint32_t height = 720;
     bool lockAspect = true;
     bool bicubic = true;
+    int canvasFillMode = 0; // 0 = Transparent, 1 = White, 2 = Color 2
+    int anchorMode = 0; // 0 = Top-Left, 1 = Center, 2 = Bottom-Right
     int activeField = 0; // 0 none, 1 width, 2 height
+    bool selectAll = false;
     std::wstring editBuffer;
 };
 
@@ -143,6 +164,7 @@ struct RenderState {
     bool canRedo = false;
     bool isModified = false;
     bool showGrid = false;
+    bool showRulers = false;
     float zoom = 1.0f;
     float panX = 0.0f;
     float panY = 0.0f;
@@ -166,6 +188,13 @@ struct RenderState {
     std::vector<std::wstring> recentFiles;
 };
 
+struct ScrollBarMetrics {
+    bool visible = false;
+    D2D1_RECT_F track = { 0, 0, 0, 0 };
+    D2D1_RECT_F thumb = { 0, 0, 0, 0 };
+    float maxPan = 0.0f;
+};
+
 class D2DRenderer {
 public:
     D2DRenderer();
@@ -181,6 +210,8 @@ public:
 
     void SyncCanvasBitmap(Canvas& canvas);
     void InvalidateCanvasBitmap() { m_canvasBitmap.Reset(); }
+    void SetRulersVisible(bool v) { m_showRulers = v; }
+    int MeasureTextHeight(const TextEditorState& ed) const;
 
     void Render(Canvas& canvas, const ToolState& tools, RenderState& state);
 
@@ -189,14 +220,18 @@ public:
     D2D1_RECT_F GetCanvasScreenRect(const Canvas& canvas, float zoom, float panX, float panY) const;
     void ScreenToCanvas(POINT pt, const Canvas& canvas, float zoom, float panX, float panY, float& outX, float& outY) const;
     float ComputeFitZoom(const Canvas& canvas) const;
+    void GetMaxPan(const Canvas& canvas, float zoom, float& outMaxPanX, float& outMaxPanY) const;
 
-    // Hit testing against elements rendered on last frame
+    // Hit testing & scrollbar metrics from last rendered frame
     UiHitBox HitTest(POINT pt) const;
     D2D1_RECT_F GetHitRect(UiHitId id, int itemIndex = -1) const;
+    const ScrollBarMetrics& GetScrollH() const { return m_scrollH; }
+    const ScrollBarMetrics& GetScrollV() const { return m_scrollV; }
 
     float GetMenuBarHeight() const { return 34.0f * m_dpiScale; }
     float GetRibbonHeight() const { return 78.0f * m_dpiScale; }
     float GetStatusBarHeight() const { return 28.0f * m_dpiScale; }
+    float GetRulerSize() const { return 20.0f * m_dpiScale; }
 
     static ThemeColors GetTheme(bool isDark);
 
@@ -219,12 +254,19 @@ private:
     uint32_t m_bmpW = 0;
     uint32_t m_bmpH = 0;
     ComPtr<ID2D1Bitmap1> m_floatingBitmap;
-    size_t m_floatingHash = 0;
+    uint64_t m_floatingRevision = 0;
     int m_floatingW = 0;
     int m_floatingH = 0;
 
     ComPtr<ID2D1Bitmap1> m_checkerBitmapLight;
     ComPtr<ID2D1Bitmap1> m_checkerBitmapDark;
+    ComPtr<ID2D1BitmapBrush> m_checkerBrushLight;
+    ComPtr<ID2D1BitmapBrush> m_checkerBrushDark;
+    ComPtr<ID2D1Bitmap1> m_colorWheelBitmap;
+
+    bool m_showRulers = false;
+    ScrollBarMetrics m_scrollH;
+    ScrollBarMetrics m_scrollV;
 
     ComPtr<IDWriteFactory> m_dwriteFactory;
     ComPtr<IDWriteTextFormat> m_fmtUi;
@@ -259,8 +301,10 @@ private:
     void DrawShapeGeometry(const ShapePreview& p, float offX, float offY, float zoom);
 
     void RenderMenuBar(const RenderState& state, const ThemeColors& th);
-    void RenderRibbon(const ToolState& tools, const RenderState& state, const ThemeColors& th);
+    void RenderRibbon(const Canvas& canvas, const ToolState& tools, const RenderState& state, const ThemeColors& th);
     void RenderViewport(Canvas& canvas, const ToolState& tools, const RenderState& state, const ThemeColors& th);
+    void RenderRulers(const Canvas& canvas, const RenderState& state, const ThemeColors& th);
+    void RenderScrollbars(const Canvas& canvas, const RenderState& state, const ThemeColors& th);
     void RenderStatusBar(const Canvas& canvas, const ToolState& tools, const RenderState& state, const ThemeColors& th);
     void RenderTooltip(const ThemeColors& th);
 
