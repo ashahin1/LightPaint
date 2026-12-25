@@ -1,0 +1,110 @@
+name: Publish GitHub Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release Tag (e.g. v1.3.0)'
+        required: true
+        default: 'v1.3.0'
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC Toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile LightPaint
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\build.ps1 -Rebuild
+
+      - name: Audit DLL Dependencies (Zero External Runtime DLLs)
+        shell: powershell
+        run: |
+          $allowed = @(
+            "USER32.dll", "KERNEL32.dll", "GDI32.dll", "COMCTL32.dll", "COMDLG32.dll",
+            "WINSPOOL.DRV", "SHELL32.dll", "dwmapi.dll", "d3d11.dll", "d2d1.dll",
+            "DWrite.dll", "ole32.dll", "OLEAUT32.dll", "ADVAPI32.dll"
+          ) | ForEach-Object { $_.ToUpperInvariant() }
+          $out = & dumpbin /dependents "bin\LightPaint.exe"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "dumpbin /dependents failed!"
+            exit 1
+          }
+          $deps = @()
+          $inDeps = $false
+          foreach ($line in $out) {
+            if ($line -match "Image has the following dependencies:") { $inDeps = $true; continue }
+            if ($inDeps -and $line -match "^\s+Summary\s*$") { break }
+            if ($inDeps -and $line.Trim() -match "^[A-Za-z0-9_.\-]+\.(dll|drv)$") {
+              $deps += $line.Trim()
+            }
+          }
+          if ($deps.Count -eq 0) {
+            Write-Error "Failed to parse DLL dependencies from dumpbin output!"
+            exit 1
+          }
+          $unexpected = $deps | Where-Object { $allowed -notcontains $_.ToUpperInvariant() }
+          Write-Host ("Detected dependencies ({0}): {1}" -f $deps.Count, ($deps -join ", "))
+          if ($unexpected.Count -gt 0) {
+            Write-Error ("Unexpected non-OS or CRT runtime DLLs found: {0}" -f ($unexpected -join ", "))
+            exit 1
+          }
+          Write-Host "DLL dependency audit PASSED! (Strictly standard Windows OS DLLs)" -ForegroundColor Green
+
+      - name: Run Test Suite Verification
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\tools\test_all.ps1
+
+      - name: Package Release Assets & Compute Checksums
+        id: pkg
+        shell: powershell
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ github.event.inputs.tag_name }}" }
+          if (-not $tag) { $tag = "v1.3.0" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          New-Item -ItemType Directory -Path "release_dist" -Force | Out-Null
+          Copy-Item "bin\LightPaint.exe" "release_dist\"
+          Copy-Item "README.md" "release_dist\"
+          Copy-Item "LICENSE" "release_dist\"
+
+          $zipName = "LightPaint-$tag-windows-x64.zip"
+          Compress-Archive -Path "release_dist\*" -DestinationPath $zipName -Force
+
+          $hashExe = (Get-FileHash "bin\LightPaint.exe" -Algorithm SHA256).Hash
+          $hashZip = (Get-FileHash $zipName -Algorithm SHA256).Hash
+
+          @(
+            "LightPaint $tag SHA-256 Checksums:",
+            "$hashExe  LightPaint.exe",
+            "$hashZip  $zipName"
+          ) | Set-Content -Path "checksums.txt"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.pkg.outputs.tag }}
+          name: LightPaint ${{ steps.pkg.outputs.tag }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            bin/LightPaint.exe
+            LightPaint-*.zip
+            checksums.txt

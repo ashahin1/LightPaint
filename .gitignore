@@ -16,4 +16,6 @@ portable.txt
 *.user
 *.suo
 dist/
+release_dist/
+checksums.txt
 *.zip
